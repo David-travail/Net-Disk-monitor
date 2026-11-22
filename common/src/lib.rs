@@ -21,8 +21,11 @@ pub struct Config {
     pub identifiant_chat_telegram: String,
     pub activer_surveillance_reseau: bool,
     pub intervalle_scrutation_reseau_secondes: u64,
+    /// Message Telegram lorsqu'un disque franchit le seuil d'alerte.
+    pub alerte_seuil_disque_telegram: bool,
     pub alerte_nouvel_appareil_telegram: bool,
-    /// Message Telegram au démarrage et à l'arrêt du moteur et de l'IHM.
+    /// Message Telegram au démarrage et à l'arrêt du moteur, et à la connexion ou
+    /// déconnexion de chaque IHM (détectée par le moteur).
     pub alerte_demarrage_arret_telegram: bool,
     /// Message Telegram à chaque connexion ou déconnexion d'appareil.
     pub alerte_connexion_deconnexion_telegram: bool,
@@ -55,6 +58,7 @@ impl Default for Config {
             identifiant_chat_telegram: String::new(),
             activer_surveillance_reseau: true,
             intervalle_scrutation_reseau_secondes: 30,
+            alerte_seuil_disque_telegram: true,
             alerte_nouvel_appareil_telegram: true,
             alerte_demarrage_arret_telegram: true,
             alerte_connexion_deconnexion_telegram: true,
@@ -73,7 +77,34 @@ impl Default for Config {
     }
 }
 
+/// Événements qui déclenchent un message Telegram, modifiables à chaud depuis l'IHM.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TelegramAlerts {
+    pub seuil_disque: bool,
+    pub nouvel_appareil: bool,
+    pub connexion_deconnexion: bool,
+    pub demarrage_arret: bool,
+}
+
 impl Config {
+    /// Événements Telegram actuellement activés.
+    pub fn telegram_alerts(&self) -> TelegramAlerts {
+        TelegramAlerts {
+            seuil_disque: self.alerte_seuil_disque_telegram,
+            nouvel_appareil: self.alerte_nouvel_appareil_telegram,
+            connexion_deconnexion: self.alerte_connexion_deconnexion_telegram,
+            demarrage_arret: self.alerte_demarrage_arret_telegram,
+        }
+    }
+
+    /// Applique les événements Telegram choisis.
+    pub fn set_telegram_alerts(&mut self, alerts: TelegramAlerts) {
+        self.alerte_seuil_disque_telegram = alerts.seuil_disque;
+        self.alerte_nouvel_appareil_telegram = alerts.nouvel_appareil;
+        self.alerte_connexion_deconnexion_telegram = alerts.connexion_deconnexion;
+        self.alerte_demarrage_arret_telegram = alerts.demarrage_arret;
+    }
+
     /// Vérifie les valeurs configurables avant leur utilisation.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.intervalle_scrutation_disque_secondes == 0
@@ -150,6 +181,12 @@ pub enum MessageClientToEngine {
         disque: bool,
         reseau: bool,
     },
+    /// Choisit à chaud les événements notifiés sur Telegram et les enregistre dans `config.toml`.
+    SetTelegramAlerts(TelegramAlerts),
+    /// Envoie immédiatement un message Telegram de test et renvoie le résultat.
+    TestTelegram,
+    /// L'IHM se ferme : le moteur signale sa déconnexion sans attendre le délai d'absence.
+    UiClosing,
     /// Associe un nom personnalisé à une adresse MAC ; un nom vide supprime l'association.
     SetDeviceAlias {
         mac: String,
@@ -165,6 +202,18 @@ pub enum MessageEngineToClient {
         seuil_alerte_disque_pourcentage: f32,
         surveillance_disque_active: bool,
         surveillance_reseau_active: bool,
+        /// Événements notifiés sur Telegram.
+        #[serde(default)]
+        alertes_telegram: TelegramAlerts,
+        /// Identifiants Telegram renseignés dans la configuration du moteur.
+        #[serde(default)]
+        telegram_configure: bool,
+        /// Problème de détection des appareils à signaler (par exemple moteur macOS sans sudo).
+        #[serde(default)]
+        avertissement_reseau: Option<String>,
+        /// Charge CPU et mémoire du processus moteur (`None` avant la première mesure).
+        #[serde(default)]
+        ressources_moteur: Option<EngineUsage>,
         /// Derniers mouvements réseau, du plus ancien au plus récent.
         network_events: Vec<NetworkEventDetails>,
     },
@@ -179,6 +228,17 @@ pub enum MessageEngineToClient {
         success: bool,
         message: String,
     },
+}
+
+/// Ressources consommées par le processus moteur lui-même.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct EngineUsage {
+    /// Charge CPU du moteur, en pourcentage de la capacité totale de la machine (0 à 100).
+    pub cpu_pourcentage: f32,
+    /// Mémoire résidente du moteur, en octets.
+    pub memoire_octets: u64,
+    /// Mémoire physique totale de la machine, en octets.
+    pub memoire_totale_octets: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

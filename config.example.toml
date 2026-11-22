@@ -5,8 +5,12 @@
 activer_surveillance_disque = true
 intervalle_scrutation_disque_secondes = 60
 seuil_alerte_disque_pourcentage = 85.0
+# Alerte Telegram lorsqu'un disque atteint le seuil ci-dessus.
+alerte_seuil_disque_telegram = true
 
 # Telegram reste desactive si les deux champs sont vides.
+# Les alertes (alerte_*_telegram) peuvent aussi etre cochees/decochees depuis l'IHM ;
+# le moteur enregistre alors le choix dans ce fichier.
 jeton_bot_telegram = ""
 identifiant_chat_telegram = ""
 delai_http_telegram_secondes = 10
@@ -16,7 +20,8 @@ activer_surveillance_reseau = true
 intervalle_scrutation_reseau_secondes = 30
 # Alerte Telegram lorsqu'un appareil jamais vu depuis le demarrage du moteur apparait.
 alerte_nouvel_appareil_telegram = true
-# Message Telegram au demarrage et a l'arret du moteur et de l'IHM.
+# Message Telegram au demarrage et a l'arret du moteur, et a la connexion/deconnexion
+# de chaque IHM (detectee par le moteur : seul le moteur a besoin des identifiants Telegram).
 alerte_demarrage_arret_telegram = true
 # Message Telegram a chaque connexion/deconnexion d'un appareil (apres le premier scan).
 alerte_connexion_deconnexion_telegram = true

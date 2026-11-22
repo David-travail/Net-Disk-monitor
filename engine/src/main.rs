@@ -23,17 +23,22 @@
 //! - `local_machine_devices` : décrit cette machine (IP, MAC, nom d'hôte).
 //! - `normalize_mac` : normalise une adresse MAC.
 //! - `parse_arp_table` : convertit le texte ARP en appareils.
-//! - `spawn_telegram_message` : envoie un message Telegram en arrière-plan.
+//! - `queue_telegram` : place un message dans la file d'envoi Telegram.
+//! - `telegram_sender` : envoie la file Telegram dans l'ordre, avec nouveaux essais.
+//! - `flush_telegram` : attend l'envoi des messages en file (arrêt du moteur).
 //! - `device_alert_text` : rédige l'alerte Telegram d'un mouvement d'appareil.
 //! - `notify_lifecycle` : signale sur Telegram le démarrage ou l'arrêt du moteur.
 //! - `shutdown_signal` : attend Ctrl+C (ou SIGTERM sous Unix).
 //! - `set_monitoring` : active ou désactive les surveillances à chaud.
+//! - `set_telegram_alerts` : choisit à chaud les événements notifiés sur Telegram.
+//! - `register_ui_poll` / `ui_closing` / `watch_ui_clients` : connexion et déconnexion des IHM.
 //! - `handle_client` : traite une requête JSON et écrit sa réponse.
 //! - `parses_linux_and_windows_arp_entries` : teste l'analyse de lignes ARP.
 
 use common::{
-    telegram, Config, DeviceDetails, DiskDetails, LargeFileDetails, MessageClientToEngine,
-    MessageEngineToClient, NetworkEventDetails, NetworkEventKind, MAX_ALIAS_CHARS,
+    telegram, Config, DeviceDetails, DiskDetails, EngineUsage, LargeFileDetails,
+    MessageClientToEngine, MessageEngineToClient, NetworkEventDetails, NetworkEventKind,
+    TelegramAlerts, MAX_ALIAS_CHARS,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -42,11 +47,11 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use sysinfo::Disks;
+use sysinfo::{Disks, System};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{watch, RwLock},
+    sync::{mpsc as tokio_mpsc, oneshot, watch, RwLock},
     time::sleep,
 };
 
@@ -69,7 +74,19 @@ struct Snapshot {
     large_files: Vec<LargeFileDetails>,
     /// Derniers mouvements réseau, limités à `MAX_NETWORK_EVENTS`.
     events: Vec<NetworkEventDetails>,
+    /// Dernière mesure de la charge du moteur.
+    usage: Option<EngineUsage>,
+    /// Problème de détection des appareils, affiché par l'IHM.
+    network_warning: Option<String>,
 }
+
+/// Avertissement lorsque macOS ne fournit aucune entrée ARP au moteur.
+const MACOS_SUDO_WARNING: &str = "Aucun appareil détecté : sous macOS, la table ARP n'est lisible \
+     qu'avec les droits administrateur. Relancez le moteur avec sudo (sudo ./engine ou \
+     sudo cargo run -p engine).";
+
+/// Période de mesure de la charge CPU et mémoire du moteur.
+const USAGE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Nombre maximal de mouvements réseau conservés pour l'IHM.
 const MAX_NETWORK_EVENTS: usize = 100;
@@ -80,7 +97,35 @@ struct EngineState {
     http_client: reqwest::Client,
     /// Noms personnalisés, indexés par adresse MAC normalisée.
     aliases: RwLock<HashMap<String, String>>,
+    /// File d'envoi des messages Telegram, traitée par `telegram_sender`.
+    telegram: tokio_mpsc::UnboundedSender<TelegramRequest>,
+    /// IHM connectées : adresse IP -> instant de la dernière demande d'état.
+    ui_clients: std::sync::Mutex<HashMap<IpAddr, tokio::time::Instant>>,
 }
+
+/// Période de vérification de la présence des IHM.
+const UI_WATCH_INTERVAL: Duration = Duration::from_secs(5);
+/// Marge ajoutée à trois intervalles d'actualisation avant de déclarer une IHM déconnectée.
+const UI_ABSENCE_MARGIN: Duration = Duration::from_secs(10);
+
+/// Élément de la file d'envoi Telegram.
+enum TelegramRequest {
+    Message {
+        text: String,
+        created: chrono::DateTime<chrono::Local>,
+    },
+    /// Répond lorsque tous les messages placés avant lui ont été traités.
+    Flush(oneshot::Sender<()>),
+}
+
+/// Durée pendant laquelle un message Telegram en échec est réessayé avant d'être abandonné.
+const TELEGRAM_MAX_RETRY: Duration = Duration::from_secs(6 * 3600);
+/// Pause entre deux messages Telegram (Telegram limite à environ un message par seconde).
+const TELEGRAM_SPACING: Duration = Duration::from_millis(1100);
+/// Au-delà de ce retard, le message indique l'heure réelle de l'événement.
+const TELEGRAM_LATE_NOTICE: Duration = Duration::from_secs(60);
+/// Délai maximal d'envoi des messages en file à l'arrêt du moteur.
+const TELEGRAM_SHUTDOWN_FLUSH: Duration = Duration::from_secs(30);
 
 /// Contenu de `noms_appareils.toml`.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -98,24 +143,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let config = load_config()?;
     let listen_address = config.adresse_ecoute_moteur.clone();
     let (config_tx, _) = watch::channel(config);
+    let (telegram_tx, telegram_rx) = tokio_mpsc::unbounded_channel();
     let state = std::sync::Arc::new(EngineState {
         snapshot: RwLock::new(Snapshot::default()),
         config: config_tx,
         http_client: reqwest::Client::builder().build()?,
         aliases: RwLock::new(load_aliases()),
+        telegram: telegram_tx,
+        ui_clients: Default::default(),
     });
+
+    tokio::spawn(telegram_sender(state.clone(), telegram_rx));
 
     tokio::spawn(monitor_disks(state.clone()));
     tokio::spawn(monitor_network(state.clone()));
     tokio::spawn(rotate_event_logs(state.clone()));
+    tokio::spawn(monitor_engine_usage(state.clone()));
+    tokio::spawn(watch_ui_clients(state.clone()));
 
-    let listener = TcpListener::bind(&listen_address).await?;
+    let listener = TcpListener::bind(&listen_address).await.map_err(|error| {
+        format!(
+            "Impossible d'écouter sur {listen_address} (adresse_ecoute_moteur) : {error}. \
+             Utilisez 127.0.0.1:7878 (cette machine), 0.0.0.0:7878 (toutes les interfaces) \
+             ou une adresse IP de cette machine."
+        )
+    })?;
     println!("Moteur NetDiskMonitor en écoute sur {listen_address}");
-    {
-        let state = state.clone();
-        let text = format!("démarré (écoute sur {listen_address})");
-        tokio::spawn(async move { notify_lifecycle(&state, &text).await });
-    }
+    notify_lifecycle(&state, &format!("démarré (écoute sur {listen_address})"));
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -137,7 +191,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     println!("Arrêt du moteur NetDiskMonitor…");
-    notify_lifecycle(&state, "arrêté").await;
+    notify_lifecycle(&state, "arrêté");
+    flush_telegram(&state, TELEGRAM_SHUTDOWN_FLUSH).await;
     Ok(())
 }
 
@@ -166,17 +221,153 @@ async fn shutdown_signal() {
 
 /// Signale sur Telegram le démarrage ou l'arrêt du moteur, si cette alerte est activée.
 ///
-/// Entrées : `state`, état partagé (configuration et client HTTP) ; `what`, fin du message.
-/// Sortie : aucune ; un échec d'envoi est signalé sur la sortie d'erreur.
-async fn notify_lifecycle(state: &EngineState, what: &str) {
+/// Entrées : `state`, état partagé (configuration et file Telegram) ; `what`, fin du message.
+/// Sortie : aucune ; le message est placé dans la file d'envoi.
+fn notify_lifecycle(state: &EngineState, what: &str) {
     let config = state.config.borrow().clone();
     if !config.alerte_demarrage_arret_telegram || !telegram::is_configured(&config) {
         return;
     }
     let host = dns_lookup::get_hostname().unwrap_or_else(|_| "machine inconnue".to_owned());
-    let text = format!("NetDiskMonitor : moteur {what} sur {host}.");
-    if let Err(error) = telegram::send_message(&state.http_client, &config, text).await {
-        eprintln!("[Telegram] Échec du message de démarrage/arrêt : {error}");
+    queue_telegram(state, format!("NetDiskMonitor : moteur {what} sur {host}."));
+}
+
+/// Place un message dans la file d'envoi Telegram ; il sera envoyé dans l'ordre d'arrivée.
+fn queue_telegram(state: &EngineState, text: String) {
+    let request = TelegramRequest::Message {
+        text,
+        created: chrono::Local::now(),
+    };
+    if let Err(error) = state.telegram.send(request) {
+        if let TelegramRequest::Message { text, .. } = error.0 {
+            eprintln!("[Telegram] File d'envoi fermée, message perdu : « {text} »");
+        }
+    }
+}
+
+/// Attend que les messages Telegram déjà en file soient envoyés, au plus `limit`.
+async fn flush_telegram(state: &EngineState, limit: Duration) {
+    let (done_tx, done_rx) = oneshot::channel();
+    if state
+        .telegram
+        .send(TelegramRequest::Flush(done_tx))
+        .is_err()
+    {
+        return;
+    }
+    if tokio::time::timeout(limit, done_rx).await.is_err() {
+        eprintln!("[Telegram] Arrêt : des messages en attente n'ont pas pu être envoyés.");
+    }
+}
+
+/// Délai avant le nouvel essai numéro `attempt` (1, 2, …) : 5 s, 10 s, 20 s… jusqu'à 5 min.
+fn telegram_retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs((5u64 << attempt.saturating_sub(1).min(6)).min(300))
+}
+
+/// Envoie les messages de la file Telegram un par un, dans l'ordre, en réessayant ceux
+/// qui échouent (réseau, délai dépassé, limite de débit Telegram…) pendant
+/// `TELEGRAM_MAX_RETRY`. Un message envoyé en retard indique l'heure de l'événement.
+async fn telegram_sender(
+    state: std::sync::Arc<EngineState>,
+    mut queue: tokio_mpsc::UnboundedReceiver<TelegramRequest>,
+) {
+    while let Some(request) = queue.recv().await {
+        let (text, created) = match request {
+            TelegramRequest::Flush(done) => {
+                let _ = done.send(());
+                continue;
+            }
+            TelegramRequest::Message { text, created } => (text, created),
+        };
+        let started = tokio::time::Instant::now();
+        let mut attempt = 0;
+        loop {
+            let config = state.config.borrow().clone();
+            if !telegram::is_configured(&config) {
+                eprintln!("[Telegram] Non configuré, message abandonné : « {text} »");
+                break;
+            }
+            let late = (chrono::Local::now() - created)
+                .to_std()
+                .is_ok_and(|age| age >= TELEGRAM_LATE_NOTICE);
+            let body = if late {
+                format!(
+                    "{text} (événement du {}, envoi retardé)",
+                    created.format("%d/%m %H:%M:%S")
+                )
+            } else {
+                text.clone()
+            };
+            match telegram::send_message(&state.http_client, &config, body).await {
+                Ok(()) => {
+                    println!(
+                        "[{}] [Telegram] Envoyé{} : « {text} »",
+                        chrono::Local::now().format("%H:%M:%S"),
+                        if attempt > 0 {
+                            format!(" après {attempt} nouvel(s) essai(s)")
+                        } else {
+                            String::new()
+                        }
+                    );
+                    break;
+                }
+                Err(error) => {
+                    attempt += 1;
+                    if started.elapsed() >= TELEGRAM_MAX_RETRY {
+                        eprintln!(
+                            "[Telegram] Abandon après {attempt} essai(s) de « {text} » : {error}"
+                        );
+                        break;
+                    }
+                    let delay = telegram_retry_delay(attempt);
+                    eprintln!(
+                        "[Telegram] Échec d'envoi de « {text} » : {error} ; nouvel essai dans {} s",
+                        delay.as_secs()
+                    );
+                    sleep(delay).await;
+                }
+            }
+        }
+        sleep(TELEGRAM_SPACING).await;
+    }
+}
+
+/// Mesure périodiquement la charge CPU et la mémoire du processus moteur.
+///
+/// La charge CPU est rapportée à l'ensemble des cœurs logiques (100 % = machine saturée).
+/// La première mesure CPU n'est disponible qu'après deux relevés.
+async fn monitor_engine_usage(state: std::sync::Arc<EngineState>) {
+    let pid = match sysinfo::get_current_pid() {
+        Ok(pid) => pid,
+        Err(error) => {
+            eprintln!("[Ressources] Identifiant du processus moteur introuvable : {error}");
+            return;
+        }
+    };
+    let cores = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1) as f32;
+    let mut system = System::new();
+    system.refresh_memory();
+    let total_memory = system.total_memory();
+    system.refresh_process(pid);
+    let mut ticker = tokio::time::interval(USAGE_INTERVAL);
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        if !system.refresh_process(pid) {
+            continue;
+        }
+        let Some(process) = system.process(pid) else {
+            continue;
+        };
+        let usage = EngineUsage {
+            cpu_pourcentage: (process.cpu_usage() / cores).clamp(0.0, 100.0),
+            memoire_octets: process.memory(),
+            memoire_totale_octets: total_memory,
+        };
+        state.snapshot.write().await.usage = Some(usage);
     }
 }
 
@@ -365,27 +556,25 @@ async fn monitor_disks(state: std::sync::Arc<EngineState>) {
                     disk.used_bytes as f64 / disk.total_bytes as f64 * 100.0
                 };
                 if percent >= f64::from(config.seuil_alerte_disque_pourcentage) {
-                    if !telegram::is_configured(&config) {
+                    if !config.alerte_seuil_disque_telegram {
+                        // Alerte décochée : rien n'est marqué, elle partira si elle est recochée.
+                    } else if !telegram::is_configured(&config) {
                         if unconfigured_alerts.insert(disk.name.clone()) {
                             eprintln!(
                                 "[Telegram] Seuil disque atteint sur {} ({percent:.1} %), mais Telegram n'est pas configuré.",
                                 disk.name
                             );
                         }
-                    } else if !alerted_disks.contains(&disk.name) {
-                        match send_telegram_alert(&state.http_client, &config, disk, percent).await
-                        {
-                            Ok(()) => {
-                                alerted_disks.insert(disk.name.clone());
-                                unconfigured_alerts.remove(&disk.name);
-                            }
-                            Err(error) => {
-                                eprintln!(
-                                    "[Telegram] Échec d'envoi de l'alerte pour {} : {error}",
-                                    disk.name
-                                );
-                            }
-                        }
+                    } else if alerted_disks.insert(disk.name.clone()) {
+                        // La file d'envoi réessaie en cas d'échec : une alerte par franchissement.
+                        unconfigured_alerts.remove(&disk.name);
+                        queue_telegram(
+                            &state,
+                            format!(
+                                "Alerte NetDiskMonitor : le disque {} est occupé à {:.1} % (seuil : {:.1} %).",
+                                disk.name, percent, config.seuil_alerte_disque_pourcentage
+                            ),
+                        );
                     }
                 } else {
                     alerted_disks.remove(&disk.name);
@@ -410,20 +599,6 @@ async fn monitor_disks(state: std::sync::Arc<EngineState>) {
             }
         }
     }
-}
-
-/// Envoie une seule alerte de franchissement du seuil au bot Telegram configuré.
-async fn send_telegram_alert(
-    client: &reqwest::Client,
-    config: &Config,
-    disk: &DiskDetails,
-    percent: f64,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let text = format!(
-        "Alerte NetDiskMonitor : le disque {} est occupé à {:.1} % (seuil : {:.1} %).",
-        disk.name, percent, config.seuil_alerte_disque_pourcentage
-    );
-    telegram::send_message(client, config, text).await
 }
 
 /// Recherche les plus gros fichiers des disques demandés sans suivre les liens symboliques.
@@ -726,6 +901,16 @@ async fn monitor_network(state: std::sync::Arc<EngineState>) {
         if config.activer_surveillance_reseau {
             match read_network_devices().await {
                 Ok((mut found, local_devices)) => {
+                    // macOS ne renvoie qu'une table ARP vide aux programmes lancés sans sudo.
+                    let warning = (cfg!(target_os = "macos") && found.is_empty())
+                        .then(|| MACOS_SUDO_WARNING.to_owned());
+                    {
+                        let mut snapshot = state.snapshot.write().await;
+                        if warning.is_some() && snapshot.network_warning.is_none() {
+                            eprintln!("[Réseau] ATTENTION : {MACOS_SUDO_WARNING}");
+                        }
+                        snapshot.network_warning = warning;
+                    }
                     scan_no += 1;
 
                     // Conserve le nom déjà connu d'un appareil.
@@ -783,18 +968,16 @@ async fn monitor_network(state: std::sync::Arc<EngineState>) {
                                 let is_new = ever_seen.insert(device.mac.clone());
                                 if !first_scan && telegram::is_configured(&config) {
                                     if is_new && config.alerte_nouvel_appareil_telegram {
-                                        spawn_telegram_message(
+                                        queue_telegram(
                                             &state,
-                                            &config,
                                             device_alert_text(
                                                 "nouvel appareil sur le réseau local",
                                                 &device,
                                             ),
                                         );
                                     } else if config.alerte_connexion_deconnexion_telegram {
-                                        spawn_telegram_message(
+                                        queue_telegram(
                                             &state,
-                                            &config,
                                             device_alert_text("connexion", &device),
                                         );
                                     }
@@ -819,11 +1002,7 @@ async fn monitor_network(state: std::sync::Arc<EngineState>) {
                             if config.alerte_connexion_deconnexion_telegram
                                 && telegram::is_configured(&config)
                             {
-                                spawn_telegram_message(
-                                    &state,
-                                    &config,
-                                    device_alert_text("déconnexion", &device),
-                                );
+                                queue_telegram(&state, device_alert_text("déconnexion", &device));
                             }
                         }
                     }
@@ -852,7 +1031,9 @@ async fn monitor_network(state: std::sync::Arc<EngineState>) {
             last_attempt.clear();
             ever_seen.clear();
             first_scan = true;
-            state.snapshot.write().await.devices.clear();
+            let mut snapshot = state.snapshot.write().await;
+            snapshot.devices.clear();
+            snapshot.network_warning = None;
         }
 
         tokio::select! {
@@ -877,20 +1058,6 @@ fn device_alert_text(what: &str, device: &DeviceDetails) -> String {
         device.mac,
         device.display_name().unwrap_or("nom inconnu")
     )
-}
-
-/// Envoie un message Telegram en arrière-plan, sans bloquer l'appelant.
-///
-/// Entrées : `state`, état partagé (client HTTP) ; `config`, identifiants ; `text`, message.
-/// Sortie : aucune ; un échec d'envoi est signalé sur la sortie d'erreur.
-fn spawn_telegram_message(state: &std::sync::Arc<EngineState>, config: &Config, text: String) {
-    let client = state.http_client.clone();
-    let config = config.clone();
-    tokio::spawn(async move {
-        if let Err(error) = telegram::send_message(&client, &config, text.clone()).await {
-            eprintln!("[Telegram] Échec d'envoi de « {text} » : {error}");
-        }
-    });
 }
 
 /// Résout le nom d'une machine à partir de son adresse IP : d'abord en interrogeant
@@ -1527,6 +1694,198 @@ fn set_monitoring(state: &EngineState, disque: bool, reseau: bool) -> MessageEng
     }
 }
 
+/// Choisit à chaud les événements notifiés sur Telegram et les enregistre dans `path`
+/// (`config.toml`). Les tâches de surveillance ne sont pas réveillées : elles relisent la
+/// configuration à leur prochain cycle. Un échec d'enregistrement n'annule pas le choix.
+fn set_telegram_alerts(
+    state: &EngineState,
+    alerts: TelegramAlerts,
+    path: &Path,
+) -> MessageEngineToClient {
+    state.config.send_if_modified(|config| {
+        config.set_telegram_alerts(alerts);
+        false
+    });
+    let label = |enabled: bool| if enabled { "oui" } else { "non" };
+    let message = format!(
+        "Alertes Telegram : seuil disque {}, nouvel appareil {}, connexion/déconnexion {}, démarrage/arrêt {}.",
+        label(alerts.seuil_disque),
+        label(alerts.nouvel_appareil),
+        label(alerts.connexion_deconnexion),
+        label(alerts.demarrage_arret)
+    );
+    println!("[Configuration] {message}");
+    if let Err(error) = save_telegram_alerts(path, alerts) {
+        let message = format!(
+            "{message} Appliqué, mais enregistrement dans {} impossible : {error}",
+            path.display()
+        );
+        eprintln!("[Configuration] {message}");
+        return MessageEngineToClient::ActionResult {
+            success: false,
+            message,
+        };
+    }
+    MessageEngineToClient::ActionResult {
+        success: true,
+        message: format!("{message} Enregistré."),
+    }
+}
+
+/// Écrit les réglages `alerte_*_telegram` dans le fichier de configuration, en conservant
+/// les autres réglages, les commentaires et la mise en forme (écriture puis renommage).
+fn save_telegram_alerts(
+    path: &Path,
+    alerts: TelegramAlerts,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let mut document: toml_edit::DocumentMut = contents.parse()?;
+    for (key, enabled) in [
+        ("alerte_seuil_disque_telegram", alerts.seuil_disque),
+        ("alerte_nouvel_appareil_telegram", alerts.nouvel_appareil),
+        (
+            "alerte_connexion_deconnexion_telegram",
+            alerts.connexion_deconnexion,
+        ),
+        ("alerte_demarrage_arret_telegram", alerts.demarrage_arret),
+    ] {
+        match document.get_mut(key).and_then(|item| item.as_value_mut()) {
+            // Remplace la valeur en gardant le commentaire éventuel en fin de ligne.
+            Some(value) => {
+                let decor = value.decor().clone();
+                *value = toml_edit::Value::from(enabled);
+                *value.decor_mut() = decor;
+            }
+            None => document[key] = toml_edit::value(enabled),
+        }
+    }
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    std::fs::write(&temporary, document.to_string())?;
+    std::fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+/// Nom lisible de la machine d'une IHM, pour les messages Telegram.
+fn ui_location(ip: IpAddr) -> String {
+    if ip.is_loopback() {
+        let host = dns_lookup::get_hostname().unwrap_or_else(|_| "machine du moteur".to_owned());
+        format!("{host} (même machine que le moteur)")
+    } else {
+        ip.to_string()
+    }
+}
+
+/// Signale sur Telegram un événement d'IHM, si l'alerte « Démarrage / arrêt » est cochée.
+fn notify_ui_event(state: &EngineState, text: String) {
+    let config = state.config.borrow().clone();
+    if config.alerte_demarrage_arret_telegram && telegram::is_configured(&config) {
+        queue_telegram(state, text.clone());
+    }
+    println!("[{}] [IHM] {text}", chrono::Local::now().format("%H:%M:%S"));
+}
+
+/// Enregistre une demande d'état d'une IHM ; sa première demande signale sa connexion.
+fn register_ui_poll(state: &EngineState, ip: IpAddr) {
+    let is_new = state
+        .ui_clients
+        .lock()
+        .map(|mut clients| clients.insert(ip, tokio::time::Instant::now()).is_none())
+        .unwrap_or(false);
+    if is_new {
+        notify_ui_event(
+            state,
+            format!("NetDiskMonitor : IHM connectée depuis {}.", ui_location(ip)),
+        );
+    }
+}
+
+/// Signale la fermeture annoncée d'une IHM.
+fn ui_closing(state: &EngineState, ip: IpAddr) {
+    let was_known = state
+        .ui_clients
+        .lock()
+        .map(|mut clients| clients.remove(&ip).is_some())
+        .unwrap_or(false);
+    if was_known {
+        notify_ui_event(
+            state,
+            format!("NetDiskMonitor : IHM fermée sur {}.", ui_location(ip)),
+        );
+    }
+}
+
+/// Détecte les IHM qui ne demandent plus l'état du moteur (fermeture brutale, réseau coupé…)
+/// au-delà de trois intervalles d'actualisation plus une marge, et signale leur déconnexion.
+async fn watch_ui_clients(state: std::sync::Arc<EngineState>) {
+    let mut ticker = tokio::time::interval(UI_WATCH_INTERVAL);
+    loop {
+        ticker.tick().await;
+        let refresh = state.config.borrow().intervalle_actualisation_ihm_secondes;
+        let limit = Duration::from_secs(refresh.saturating_mul(3)) + UI_ABSENCE_MARGIN;
+        let gone: Vec<IpAddr> = match state.ui_clients.lock() {
+            Ok(mut clients) => {
+                let gone: Vec<IpAddr> = clients
+                    .iter()
+                    .filter(|(_, last)| last.elapsed() > limit)
+                    .map(|(ip, _)| *ip)
+                    .collect();
+                for ip in &gone {
+                    clients.remove(ip);
+                }
+                gone
+            }
+            Err(_) => Vec::new(),
+        };
+        for ip in gone {
+            notify_ui_event(
+                &state,
+                format!(
+                    "NetDiskMonitor : IHM déconnectée (sans nouvelles depuis {} s) : {}.",
+                    limit.as_secs(),
+                    ui_location(ip)
+                ),
+            );
+        }
+    }
+}
+
+/// Envoie directement (hors file) un message Telegram de test, pour vérifier les
+/// identifiants et l'accès réseau du moteur ; l'erreur éventuelle est renvoyée au client.
+async fn send_test_telegram(state: &EngineState) -> MessageEngineToClient {
+    let config = state.config.borrow().clone();
+    if !telegram::is_configured(&config) {
+        return MessageEngineToClient::ActionResult {
+            success: false,
+            message:
+                "Telegram n'est pas configuré sur le moteur (jeton et identifiant du chat vides)."
+                    .into(),
+        };
+    }
+    let host = dns_lookup::get_hostname().unwrap_or_else(|_| "machine inconnue".to_owned());
+    let text = format!("NetDiskMonitor : message de test envoyé par le moteur sur {host}.");
+    match telegram::send_message(&state.http_client, &config, text).await {
+        Ok(()) => {
+            println!("[Telegram] Message de test envoyé.");
+            MessageEngineToClient::ActionResult {
+                success: true,
+                message: "Message Telegram de test envoyé par le moteur.".into(),
+            }
+        }
+        Err(error) => {
+            eprintln!("[Telegram] Échec du message de test : {error}");
+            MessageEngineToClient::ActionResult {
+                success: false,
+                message: format!("Échec du message Telegram de test : {error}"),
+            }
+        }
+    }
+}
+
 /// Lit une requête JSON du client, l'exécute et renvoie une réponse JSON sur la connexion.
 ///
 /// Entrées : `stream`, connexion TCP du client ; `state`, état partagé du moteur.
@@ -1535,6 +1894,7 @@ async fn handle_client(
     stream: TcpStream,
     state: std::sync::Arc<EngineState>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let peer = stream.peer_addr().ok().map(|address| address.ip());
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half).take(MAX_REQUEST_BYTES);
     let mut line = String::new();
@@ -1544,27 +1904,36 @@ async fn handle_client(
 
     let response = match serde_json::from_str::<MessageClientToEngine>(&line) {
         Ok(MessageClientToEngine::GetStatus) => {
+            if let Some(ip) = peer {
+                register_ui_poll(&state, ip);
+            }
             let snapshot = state.snapshot.read().await;
             let aliases = state.aliases.read().await;
             let mut devices = snapshot.devices.clone();
             apply_aliases(devices.iter_mut(), &aliases);
             let mut events = snapshot.events.clone();
             apply_aliases(events.iter_mut().map(|event| &mut event.device), &aliases);
-            let (threshold, disk_enabled, network_enabled) = {
+            let (threshold, disk_enabled, network_enabled, alerts, telegram_ready) = {
                 let config = state.config.borrow();
                 (
                     config.seuil_alerte_disque_pourcentage,
                     config.activer_surveillance_disque,
                     config.activer_surveillance_reseau,
+                    config.telegram_alerts(),
+                    telegram::is_configured(&config),
                 )
             };
             MessageEngineToClient::StatusSnapshot {
                 disk_info: snapshot.disks.clone(),
                 connected_devices: devices,
                 network_events: events,
+                avertissement_reseau: snapshot.network_warning.clone(),
+                ressources_moteur: snapshot.usage,
                 seuil_alerte_disque_pourcentage: threshold,
                 surveillance_disque_active: disk_enabled,
                 surveillance_reseau_active: network_enabled,
+                alertes_telegram: alerts,
+                telegram_configure: telegram_ready,
             }
         }
         Ok(MessageClientToEngine::ScanLargeFiles { disques }) => {
@@ -1606,6 +1975,19 @@ async fn handle_client(
         Ok(MessageClientToEngine::SetMonitoring { disque, reseau }) => {
             set_monitoring(&state, disque, reseau)
         }
+        Ok(MessageClientToEngine::SetTelegramAlerts(alerts)) => {
+            set_telegram_alerts(&state, alerts, Path::new(CONFIG_PATH))
+        }
+        Ok(MessageClientToEngine::TestTelegram) => send_test_telegram(&state).await,
+        Ok(MessageClientToEngine::UiClosing) => {
+            if let Some(ip) = peer {
+                ui_closing(&state, ip);
+            }
+            MessageEngineToClient::ActionResult {
+                success: true,
+                message: "Fermeture de l'IHM prise en compte.".into(),
+            }
+        }
         Ok(MessageClientToEngine::SetDeviceAlias { mac, alias }) => {
             set_device_alias(&state, &mac, &alias, true).await
         }
@@ -1624,20 +2006,21 @@ async fn handle_client(
     Ok(())
 }
 
-
-
-
-//////.  DEBUT DES FONCTIONS DE TEST 
+//////.  DEBUT DES FONCTIONS DE TEST
 
 #[cfg(test)]
 mod tests {
     use super::{
         archive_previous_day_log, build_ptr_query, clean_alias, delete_selected_files,
         is_virtual_interface, keep_confirmed_macos_entries, normalize_mac, parse_arp_table,
-        parse_ptr_response, purge_old_logs, set_device_alias, set_monitoring, subnet_hosts,
-        validate_config, EngineState, Snapshot,
+        parse_ptr_response, purge_old_logs, set_device_alias, set_monitoring, set_telegram_alerts,
+        subnet_hosts, validate_config, EngineState, Snapshot, TelegramAlerts,
+    };
+    use super::{
+        flush_telegram, queue_telegram, telegram_retry_delay, telegram_sender, tokio_mpsc,
     };
     use common::{Config, LargeFileDetails, MessageEngineToClient};
+    use std::time::Duration;
     use std::{sync::Arc, time::SystemTime};
     use tokio::sync::{watch, RwLock};
 
@@ -1785,6 +2168,8 @@ mod tests {
             config,
             http_client: reqwest::Client::new(),
             aliases: RwLock::new(Default::default()),
+            telegram: tokio_mpsc::unbounded_channel().0,
+            ui_clients: Default::default(),
         });
         let response = delete_selected_files(
             &state,
@@ -1813,6 +2198,8 @@ mod tests {
             config,
             http_client: reqwest::Client::new(),
             aliases: RwLock::new(Default::default()),
+            telegram: tokio_mpsc::unbounded_channel().0,
+            ui_clients: Default::default(),
         };
         receiver.mark_unchanged();
 
@@ -1829,6 +2216,97 @@ mod tests {
 
         set_monitoring(&state, false, true);
         assert!(!receiver.has_changed().expect("channel open"));
+    }
+
+    #[test]
+    /// Vérifie que le choix des alertes Telegram est appliqué sans réveiller les surveillances
+    /// et enregistré dans le fichier de configuration sans perdre ses commentaires.
+    fn sets_and_saves_telegram_alerts() {
+        let (config, mut receiver) = watch::channel(Config::default());
+        let state = EngineState {
+            snapshot: RwLock::new(Snapshot::default()),
+            config,
+            http_client: reqwest::Client::new(),
+            aliases: RwLock::new(Default::default()),
+            telegram: tokio_mpsc::unbounded_channel().0,
+            ui_clients: Default::default(),
+        };
+        receiver.mark_unchanged();
+        let alerts = TelegramAlerts {
+            seuil_disque: false,
+            nouvel_appareil: true,
+            connexion_deconnexion: false,
+            demarrage_arret: true,
+        };
+
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "net-disk-monitor-config-test-{}-{unique}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "# Commentaire conserve\njeton_bot_telegram = \"secret\"\n\
+             # Nouvel appareil\nalerte_nouvel_appareil_telegram = false # fin de ligne\n\
+             alerte_connexion_deconnexion_telegram = true\n",
+        )
+        .expect("write test config");
+
+        let response = set_telegram_alerts(&state, alerts, &path);
+
+        assert!(matches!(
+            response,
+            MessageEngineToClient::ActionResult { success: true, .. }
+        ));
+        assert!(!receiver.has_changed().expect("channel open"));
+        assert_eq!(receiver.borrow().telegram_alerts(), alerts);
+        assert!(!receiver.borrow().alerte_seuil_disque_telegram);
+
+        let saved = std::fs::read_to_string(&path).expect("read saved config");
+        std::fs::remove_file(&path).expect("remove test config");
+        assert!(saved.contains("# Commentaire conserve"));
+        assert!(saved.contains("jeton_bot_telegram = \"secret\""));
+        assert!(saved.contains("alerte_nouvel_appareil_telegram = true # fin de ligne"));
+        let reloaded: Config = toml::from_str(&saved).expect("parse saved config");
+        assert_eq!(reloaded.telegram_alerts(), alerts);
+    }
+
+    #[test]
+    /// Vérifie la progression des délais entre deux essais d'envoi Telegram.
+    fn telegram_retry_delays_grow_then_cap() {
+        let delays: Vec<u64> = (1..=9)
+            .map(|attempt| telegram_retry_delay(attempt).as_secs())
+            .collect();
+        assert_eq!(delays, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+    }
+
+    #[tokio::test]
+    /// Vérifie que la file Telegram traite les messages puis répond à la demande de vidage
+    /// (sans identifiants, les messages sont abandonnés sans tentative réseau).
+    async fn telegram_queue_processes_messages_then_flushes() {
+        let (config, _receiver) = watch::channel(Config::default());
+        let (telegram, queue) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(EngineState {
+            snapshot: RwLock::new(Snapshot::default()),
+            config,
+            http_client: reqwest::Client::new(),
+            aliases: RwLock::new(Default::default()),
+            telegram,
+            ui_clients: Default::default(),
+        });
+        let sender = tokio::spawn(telegram_sender(state.clone(), queue));
+
+        queue_telegram(&state, "premier".into());
+        queue_telegram(&state, "second".into());
+        let started = std::time::Instant::now();
+        flush_telegram(&state, Duration::from_secs(10)).await;
+
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!sender.is_finished());
+        sender.abort();
     }
 
     #[test]
@@ -1953,6 +2431,8 @@ Neighbor                Linklayer Address Expire(O) Expire(I)          Netif Ref
             config,
             http_client: reqwest::Client::new(),
             aliases: RwLock::new(Default::default()),
+            telegram: tokio_mpsc::unbounded_channel().0,
+            ui_clients: Default::default(),
         };
 
         let response =

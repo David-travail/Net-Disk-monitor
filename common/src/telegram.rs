@@ -36,13 +36,27 @@ pub async fn send_message(
                 }))
                 .send()
                 .await
-                .map_err(|error| error.without_url())?
+                .map_err(describe_error)?
                 .error_for_status()
-                .map_err(|error| error.without_url())?;
+                .map_err(describe_error)?;
             Ok::<(), Box<dyn Error + Send + Sync>>(())
         },
     )
     .await
     .map_err(|_| "Délai d'attente Telegram dépassé")??;
     Ok(())
+}
+
+/// Décrit une erreur HTTP avec toutes ses causes (DNS, connexion, TLS…), sans l'URL
+/// qui contient le jeton du bot.
+fn describe_error(error: reqwest::Error) -> Box<dyn Error + Send + Sync> {
+    let error = error.without_url();
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(" : ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text.into()
 }

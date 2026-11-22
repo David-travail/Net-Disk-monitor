@@ -10,6 +10,8 @@ serde.workspace = true
 serde_json.workspace = true
 sysinfo = "0.30"
 toml.workspace = true
+# Modification de config.toml en conservant commentaires et mise en forme
+toml_edit = "0.22"
 reqwest.workspace = true
 # Découverte des interfaces réseau IPv4 locales (Windows, Linux, macOS)
 get_if_addrs = "0.5"

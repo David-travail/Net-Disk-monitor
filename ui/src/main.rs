@@ -7,19 +7,21 @@
 //! - `NetDiskMonitorApp::new` : crée l'état de l'interface.
 //! - `NetDiskMonitorApp::receive_updates` : applique les réponses reçues du moteur.
 //! - `NetDiskMonitorApp::show_monitoring_toggles` : active/désactive les surveillances.
+//! - `NetDiskMonitorApp::show_telegram_alerts_menu` : coche les événements notifiés sur Telegram.
 //! - `stacked_blocks` : répartit la hauteur entre blocs, avec poignées de redimensionnement.
 //! - `NetDiskMonitorApp::show_*` : dessinent chaque bloc (disques, fichiers, appareils, mouvements).
 //! - `NetDiskMonitorApp::update` : dessine et actualise la fenêtre.
-//! - `main` : démarre la collecte réseau et ouvre la fenêtre graphique.
-//! - `notify_ui_lifecycle` : signale sur Telegram le lancement ou l'arrêt de l'IHM.
+//! - `main` : démarre la collecte réseau et ouvre la fenêtre graphique ; un premier argument
+//!   facultatif (`ui 192.168.1.50:7878`) remplace `adresse_moteur` de `config.toml`.
+//! - `announce_ui_closing` : prévient le moteur de la fermeture de l'IHM (il notifie Telegram).
 //! - `start_status_polling` : exécute les demandes d'état périodiques en arrière-plan.
 //! - `request_engine` : transmet une requête au moteur via TCP.
 //! - `format_bytes` : convertit une taille en unité lisible.
 //! - `formats_disk_sizes_in_human_readable_units` : teste le formatage des tailles.
 
 use common::{
-    telegram, Config, DeviceDetails, DiskDetails, LargeFileDetails, MessageClientToEngine,
-    MessageEngineToClient, NetworkEventDetails, NetworkEventKind, MAX_ALIAS_CHARS,
+    Config, DeviceDetails, DiskDetails, EngineUsage, LargeFileDetails, MessageClientToEngine,
+    MessageEngineToClient, NetworkEventDetails, NetworkEventKind, TelegramAlerts, MAX_ALIAS_CHARS,
 };
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
@@ -59,6 +61,13 @@ struct MonitorData {
     last_scan_disks: Vec<String>,
     /// État des surveillances rapporté par le moteur (`None` tant qu'il n'a pas répondu).
     monitoring: Option<(bool, bool)>,
+    /// Événements notifiés sur Telegram et présence des identifiants côté moteur
+    /// (`None` tant que le moteur n'a pas répondu).
+    telegram_alerts: Option<(TelegramAlerts, bool)>,
+    /// Charge CPU et mémoire du processus moteur.
+    engine_usage: Option<EngineUsage>,
+    /// Problème de détection des appareils signalé par le moteur.
+    network_warning: Option<String>,
 }
 
 struct NetDiskMonitorApp {
@@ -121,8 +130,15 @@ impl NetDiskMonitorApp {
                     seuil_alerte_disque_pourcentage,
                     surveillance_disque_active,
                     surveillance_reseau_active,
+                    alertes_telegram,
+                    telegram_configure,
+                    ressources_moteur,
+                    avertissement_reseau,
                     network_events,
                 }) => {
+                    self.data.network_warning = avertissement_reseau;
+                    self.data.engine_usage = ressources_moteur;
+                    self.data.telegram_alerts = Some((alertes_telegram, telegram_configure));
                     self.data.network_events = network_events;
                     self.data.monitoring =
                         Some((surveillance_disque_active, surveillance_reseau_active));
@@ -207,6 +223,77 @@ impl NetDiskMonitorApp {
                 Err(error) => {
                     self.data.last_error = Some(format!(
                         "Impossible de modifier les surveillances : {error}"
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Affiche le menu des événements notifiés sur Telegram et transmet les changements au moteur.
+    ///
+    /// Le menu reste grisé tant que l'état du moteur n'est pas connu.
+    fn show_telegram_alerts_menu(&mut self, ui: &mut egui::Ui) {
+        let Some((mut alerts, configured)) = self.data.telegram_alerts else {
+            ui.add_enabled(false, egui::Button::new("Alertes Telegram"));
+            return;
+        };
+        let before = alerts;
+        let mut send_test = false;
+        ui.menu_button("Alertes Telegram", |ui| {
+            if !configured {
+                ui.colored_label(
+                    colors::warning(ui),
+                    "Telegram n'est pas configuré sur le moteur : aucun message ne sera envoyé.",
+                );
+                ui.separator();
+            }
+            ui.checkbox(
+                &mut alerts.seuil_disque,
+                "Seuil d'occupation disque atteint",
+            );
+            ui.checkbox(&mut alerts.nouvel_appareil, "Nouvel appareil sur le réseau");
+            ui.checkbox(
+                &mut alerts.connexion_deconnexion,
+                "Connexion / déconnexion d'un appareil",
+            );
+            ui.checkbox(
+                &mut alerts.demarrage_arret,
+                "Démarrage / arrêt du moteur et de l'IHM",
+            );
+            ui.separator();
+            ui.weak("Appliqué immédiatement et enregistré dans config.toml (moteur).");
+            ui.separator();
+            if ui
+                .add_enabled(configured, egui::Button::new("Envoyer un message de test"))
+                .on_hover_text("Le moteur envoie tout de suite un message et affiche le résultat.")
+                .clicked()
+            {
+                send_test = true;
+                ui.close_menu();
+            }
+        });
+        if send_test {
+            match self.requests.send(MessageClientToEngine::TestTelegram) {
+                Ok(()) => {
+                    self.data.status_message =
+                        Some((true, "Envoi du message Telegram de test…".into()));
+                }
+                Err(error) => {
+                    self.data.last_error = Some(format!(
+                        "Impossible de demander le message de test : {error}"
+                    ));
+                }
+            }
+        }
+        if alerts != before {
+            match self
+                .requests
+                .send(MessageClientToEngine::SetTelegramAlerts(alerts))
+            {
+                Ok(()) => self.data.telegram_alerts = Some((alerts, configured)),
+                Err(error) => {
+                    self.data.last_error = Some(format!(
+                        "Impossible de modifier les alertes Telegram : {error}"
                     ));
                 }
             }
@@ -653,6 +740,9 @@ impl NetDiskMonitorApp {
             ui.label("Surveillance réseau désactivée.");
             return;
         }
+        if let Some(warning) = &self.data.network_warning {
+            ui.colored_label(colors::warning(ui), format!("⚠ {warning}"));
+        }
         if self.data.devices.is_empty() {
             ui.label("Aucun appareil détecté dans la table ARP.");
             return;
@@ -965,6 +1055,8 @@ impl eframe::App for NetDiskMonitorApp {
                 ui.heading("NetDiskMonitor");
                 ui.separator();
                 self.show_monitoring_toggles(ui);
+                ui.separator();
+                self.show_telegram_alerts_menu(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(format!(
                         "Actualisation toutes les {} secondes",
@@ -978,6 +1070,29 @@ impl eframe::App for NetDiskMonitorApp {
         egui::TopBottomPanel::bottom("footer").show(context, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!("Moteur : {}", self.engine_address));
+                ui.separator();
+                match self.data.engine_usage {
+                    Some(usage) => {
+                        let memory_percent = if usage.memoire_totale_octets == 0 {
+                            0.0
+                        } else {
+                            usage.memoire_octets as f64 / usage.memoire_totale_octets as f64 * 100.0
+                        };
+                        ui.label(format!(
+                            "CPU moteur : {:.1} %  ·  Mémoire moteur : {} ({:.1} %)",
+                            usage.cpu_pourcentage,
+                            format_bytes(usage.memoire_octets),
+                            memory_percent
+                        ))
+                        .on_hover_text(
+                            "Ressources consommées par le processus moteur lui-même. \
+                             CPU : part de la capacité totale de la machine (tous cœurs).",
+                        );
+                    }
+                    None => {
+                        ui.weak("CPU / mémoire moteur : mesure en cours…");
+                    }
+                }
                 ui.separator();
                 ui.label("État actualisé automatiquement");
             });
@@ -1024,15 +1139,15 @@ impl eframe::App for NetDiskMonitorApp {
 /// Sortie : résultat eframe, avec une erreur si la fenêtre ne peut pas être créée.
 fn main() -> Result<(), eframe::Error> {
     let (updates_tx, updates_rx) = mpsc::channel();
-    let (config, configuration_error) = match load_ui_config() {
+    let (mut config, configuration_error) = match load_ui_config() {
         Ok(config) => (config, None),
         Err(error) => (Config::default(), Some(error)),
     };
-    let lifecycle_config = config.clone();
-    let startup_notification = {
-        let config = config.clone();
-        std::thread::spawn(move || notify_ui_lifecycle(&config, "lancée"))
-    };
+    // Premier argument facultatif : adresse du moteur, prioritaire sur `adresse_moteur`.
+    if let Some(address) = std::env::args().nth(1).filter(|arg| !arg.trim().is_empty()) {
+        config.adresse_moteur = address.trim().to_owned();
+    }
+    let engine_address = config.adresse_moteur.clone();
     let (requests_tx, requests_rx) = tokio_mpsc::unbounded_channel();
     start_status_polling(
         updates_tx,
@@ -1064,38 +1179,26 @@ fn main() -> Result<(), eframe::Error> {
         }),
     );
 
-    // Garantit l'ordre des messages : le lancement est envoyé (ou abandonné) avant l'arrêt.
-    let _ = startup_notification.join();
-    notify_ui_lifecycle(&lifecycle_config, "arrêtée");
+    announce_ui_closing(&engine_address);
     result
 }
 
-/// Signale sur Telegram le lancement ou l'arrêt de l'IHM, si cette alerte est activée.
-///
-/// Entrées : `config`, identifiants Telegram et options ; `what`, état de l'IHM.
-/// Sortie : aucune ; bloque au plus `delai_http_telegram_secondes`, un échec est
-/// signalé sur la sortie d'erreur.
-fn notify_ui_lifecycle(config: &Config, what: &str) {
-    if !config.alerte_demarrage_arret_telegram || !telegram::is_configured(config) {
-        return;
-    }
-    let text = format!(
-        "NetDiskMonitor : IHM {what} (moteur : {}).",
-        config.adresse_moteur
-    );
+/// Prévient le moteur que l'IHM se ferme ; c'est le moteur qui envoie la notification
+/// Telegram (sa connexion est détectée à la première demande d'état). Sans réponse, le
+/// moteur détectera l'absence de l'IHM après quelques intervalles d'actualisation.
+fn announce_ui_closing(engine_address: &str) {
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| error.to_string())
         .and_then(|runtime| {
-            runtime.block_on(async {
-                telegram::send_message(&reqwest::Client::new(), config, text)
-                    .await
-                    .map_err(|error| error.to_string())
-            })
+            runtime.block_on(request_engine(
+                MessageClientToEngine::UiClosing,
+                engine_address,
+            ))
         });
     if let Err(error) = result {
-        eprintln!("[Telegram] Échec du message de lancement/arrêt de l'IHM : {error}");
+        eprintln!("[IHM] Impossible de prévenir le moteur de la fermeture : {error}");
     }
 }
 
@@ -1153,7 +1256,8 @@ async fn request_engine(
     // L'analyse des disques et la suppression peuvent être longues : pas de délai de réponse.
     let response_timeout = match request {
         MessageClientToEngine::ScanLargeFiles { .. }
-        | MessageClientToEngine::DeleteFiles { .. } => None,
+        | MessageClientToEngine::DeleteFiles { .. }
+        | MessageClientToEngine::TestTelegram => None,
         _ => Some(RESPONSE_TIMEOUT),
     };
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(engine_address))
@@ -1257,8 +1361,8 @@ mod tests {
 
     #[test]
     fn reads_all_ui_settings_from_the_shared_config_file() {
-        let config =
-            parse_ui_config(include_str!("../../config.example.toml")).expect("parse shared config");
+        let config = parse_ui_config(include_str!("../../config.example.toml"))
+            .expect("parse shared config");
 
         assert_eq!(config.adresse_moteur, "127.0.0.1:7878");
         assert_eq!(config.intervalle_actualisation_ihm_secondes, 3);

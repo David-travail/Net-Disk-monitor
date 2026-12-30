@@ -3,7 +3,7 @@ resolver = "2"
 members = [
     "common",
     "engine",
-    "ui",
+    "NetDisk-ui",
 ]
 
 [workspace.package]

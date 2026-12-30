@@ -6,6 +6,9 @@
 //! - `load_config` : charge `config.toml` ou le crée avec les valeurs par défaut.
 //! - `validate_config` : vérifie que les intervalles et le seuil sont valides.
 //! - `monitor_disks` : actualise périodiquement les informations des disques.
+//! - `scan_large_files` / `scan_directories` : recherchent les plus gros fichiers des disques
+//!   choisis (avec taille minimale) ou des répertoires choisis (sans taille minimale).
+//! - `list_directory` : liste les sous-répertoires d'un répertoire, pour les choisir dans l'IHM.
 //! - `monitor_network` : suit les appareils et journalise connexions/déconnexions.
 //! - `resolve_hostname` : retrouve le nom d'une machine (mDNS puis DNS inverse).
 //! - `mdns_reverse_lookup` : interroge un appareil en mDNS pour obtenir son nom.
@@ -29,8 +32,9 @@
 //! - `device_alert_text` : rédige l'alerte Telegram d'un mouvement d'appareil.
 //! - `notify_lifecycle` : signale sur Telegram le démarrage ou l'arrêt du moteur.
 //! - `shutdown_signal` : attend Ctrl+C (ou SIGTERM sous Unix).
-//! - `set_monitoring` : active ou désactive les surveillances à chaud.
+//! - `set_monitoring` : active ou désactive les surveillances à chaud et les enregistre.
 //! - `set_telegram_alerts` : choisit à chaud les événements notifiés sur Telegram.
+//! - `save_config_flags` : enregistre des réglages booléens dans `config.toml`.
 //! - `register_ui_poll` / `ui_closing` / `watch_ui_clients` : connexion et déconnexion des IHM.
 //! - `handle_client` : traite une requête JSON et écrit sa réponse.
 //! - `parses_linux_and_windows_arp_entries` : teste l'analyse de lignes ARP.
@@ -38,10 +42,11 @@
 use common::{
     telegram, Config, DeviceDetails, DiskDetails, EngineUsage, LargeFileDetails,
     MessageClientToEngine, MessageEngineToClient, NetworkEventDetails, NetworkEventKind,
-    TelegramAlerts, MAX_ALIAS_CHARS,
+    TelegramAlerts, MAX_ALIAS_CHARS, MAX_DIRECTORY_ENTRIES, MAX_SCAN_DIRECTORIES,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
     error::Error,
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
@@ -601,6 +606,26 @@ async fn monitor_disks(state: std::sync::Arc<EngineState>) {
     }
 }
 
+/// Points de montage des disques de la machine du moteur.
+fn mount_points() -> Vec<PathBuf> {
+    Disks::new_with_refreshed_list()
+        .iter()
+        .map(|disk| disk.mount_point().to_path_buf())
+        .collect()
+}
+
+/// Dossiers de systèmes de fichiers virtuels, jamais parcourus : leurs tailles sont
+/// fictives (ex. /proc/kcore sous Linux).
+fn virtual_directories() -> Vec<PathBuf> {
+    if cfg!(target_os = "linux") {
+        ["/proc", "/sys", "/dev", "/run"]
+            .map(PathBuf::from)
+            .to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Recherche les plus gros fichiers des disques demandés sans suivre les liens symboliques.
 ///
 /// Entrées : `minimum_size_bytes`, taille minimale ; `maximum_files`, nombre de résultats ;
@@ -615,36 +640,57 @@ fn scan_large_files(
     maximum_files: usize,
     requested: &[String],
 ) -> Result<Vec<LargeFileDetails>, Box<dyn Error + Send + Sync>> {
-    let disks = Disks::new_with_refreshed_list();
-    let mount_points: Vec<PathBuf> = disks
-        .iter()
-        .map(|disk| disk.mount_point().to_path_buf())
-        .collect();
+    let mount_points = mount_points();
     let roots = select_scan_roots(&mount_points, requested)?;
+    let mut excluded: HashSet<PathBuf> = mount_points.into_iter().collect();
+    excluded.extend(virtual_directories());
+    run_scan(
+        LargeFileScan::new(minimum_size_bytes, maximum_files, excluded),
+        roots,
+        "volume",
+    )
+}
 
-    let mut scan = LargeFileScan {
-        minimum_size_bytes,
-        excluded_directories: mount_points.iter().cloned().collect(),
-        ..LargeFileScan::default()
-    };
-    if cfg!(target_os = "linux") {
-        // Systèmes de fichiers virtuels : tailles fictives (ex. /proc/kcore).
-        scan.excluded_directories
-            .extend(["/proc", "/sys", "/dev", "/run"].map(PathBuf::from));
-    }
+/// Recherche les plus gros fichiers des répertoires demandés, sans taille minimale :
+/// seuls les `maximum_files` plus volumineux sont conservés.
+///
+/// Contrairement à l'analyse par disque, un disque monté à l'intérieur d'un répertoire
+/// choisi est parcouru (le répertoire a été choisi explicitement).
+fn scan_directories(
+    maximum_files: usize,
+    requested: &[String],
+) -> Result<Vec<LargeFileDetails>, Box<dyn Error + Send + Sync>> {
+    let roots = select_scan_directories(requested)?;
+    let excluded = virtual_directories().into_iter().collect();
+    run_scan(
+        LargeFileScan::new(0, maximum_files, excluded),
+        roots,
+        "répertoire",
+    )
+}
+
+/// Parcourt les racines indiquées et renvoie les fichiers retenus, du plus gros au plus petit.
+///
+/// Entrées : `scan`, analyse préparée ; `roots`, dossiers à parcourir ; `kind`, nature des
+/// racines (« volume », « répertoire ») pour les messages.
+/// Sortie : erreur si aucune racine n'a pu être lue.
+fn run_scan(
+    mut scan: LargeFileScan,
+    roots: Vec<PathBuf>,
+    kind: &str,
+) -> Result<Vec<LargeFileDetails>, Box<dyn Error + Send + Sync>> {
     let mut readable_roots = 0;
-
     for root in roots {
         match std::fs::metadata(&root) {
             Ok(metadata) if !scan.first_visit(&metadata) => {
-                // Volume déjà parcouru par un autre chemin.
+                // Dossier déjà parcouru par un autre chemin.
                 readable_roots += 1;
                 continue;
             }
             Ok(_) => {}
             Err(error) => {
                 eprintln!(
-                    "[Analyse] Impossible de lire le volume {} : {error}",
+                    "[Analyse] Impossible de lire le {kind} {} : {error}",
                     root.display()
                 );
                 continue;
@@ -653,20 +699,14 @@ fn scan_large_files(
         if scan.visit_directory(&root) {
             readable_roots += 1;
         } else {
-            eprintln!("[Analyse] Impossible de lire le volume {}", root.display());
+            eprintln!("[Analyse] Impossible de lire le {kind} {}", root.display());
         }
     }
 
     if readable_roots == 0 {
-        return Err("Aucun volume n'a pu être analysé.".into());
+        return Err(format!("Aucun {kind} n'a pu être analysé.").into());
     }
-
-    let mut files = scan.files;
-    files.sort_unstable_by(|left, right| right.size_bytes.cmp(&left.size_bytes));
-    let mut unique_paths = HashSet::new();
-    files.retain(|file| unique_paths.insert(file.path.clone()));
-    files.truncate(maximum_files);
-    Ok(files)
+    Ok(scan.into_files())
 }
 
 /// Détermine les points de montage à analyser.
@@ -693,11 +733,107 @@ fn select_scan_roots(
     Ok(roots)
 }
 
+/// Vérifie les répertoires demandés par l'IHM.
+///
+/// Sortie : répertoires absolus existants, sans doublon ; un répertoire contenu dans un
+/// autre répertoire demandé est retiré (il est parcouru avec lui). Erreur si la liste est
+/// vide ou trop longue, ou si un chemin n'est pas un répertoire absolu accessible.
+fn select_scan_directories(
+    requested: &[String],
+) -> Result<Vec<PathBuf>, Box<dyn Error + Send + Sync>> {
+    if requested.is_empty() {
+        return Err("Aucun répertoire à analyser.".into());
+    }
+    if requested.len() > MAX_SCAN_DIRECTORIES {
+        return Err(format!("Au plus {MAX_SCAN_DIRECTORIES} répertoires par analyse.").into());
+    }
+    let mut roots = Vec::new();
+    for name in requested {
+        let path = PathBuf::from(name);
+        if !path.is_absolute() {
+            return Err(format!("Chemin non absolu : {name}").into());
+        }
+        match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => roots.push(path),
+            Ok(_) => return Err(format!("Ce n'est pas un répertoire : {name}").into()),
+            Err(error) => return Err(format!("Répertoire inaccessible : {name} ({error})").into()),
+        }
+    }
+    // Le tri par composants place chaque répertoire avant ceux qu'il contient.
+    roots.sort();
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        if !kept.iter().any(|parent| root.starts_with(parent)) {
+            kept.push(root);
+        }
+    }
+    Ok(kept)
+}
+
+/// Liste les sous-répertoires d'un répertoire de la machine du moteur, pour que l'IHM
+/// choisisse les répertoires à analyser. Les liens symboliques ne sont pas listés.
+///
+/// Entrées : `path`, chemin absolu ; vide pour lister les disques (points de montage).
+/// Sortie : `DirectoryListing`, avec `erreur` renseignée en cas d'échec.
+fn list_directory(path: &str) -> MessageEngineToClient {
+    if path.trim().is_empty() {
+        let mut directories: Vec<String> = mount_points()
+            .iter()
+            .map(|mount| mount.to_string_lossy().into_owned())
+            .collect();
+        directories.sort();
+        directories.dedup();
+        return MessageEngineToClient::DirectoryListing {
+            path: String::new(),
+            parent: None,
+            directories,
+            tronque: false,
+            erreur: None,
+        };
+    }
+    let directory = Path::new(path);
+    let parent = directory
+        .parent()
+        .map(|parent| parent.to_string_lossy().into_owned());
+    let failure = |message: String| MessageEngineToClient::DirectoryListing {
+        path: path.to_owned(),
+        parent: parent.clone(),
+        directories: Vec::new(),
+        tronque: false,
+        erreur: Some(message),
+    };
+    if !directory.is_absolute() {
+        return failure(format!("Chemin non absolu : {path}"));
+    }
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => return failure(format!("Lecture impossible de {path} : {error}")),
+    };
+    let mut directories: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path().to_string_lossy().into_owned())
+        .collect();
+    directories.sort_by_key(|name| name.to_lowercase());
+    let tronque = directories.len() > MAX_DIRECTORY_ENTRIES;
+    directories.truncate(MAX_DIRECTORY_ENTRIES);
+    MessageEngineToClient::DirectoryListing {
+        path: path.to_owned(),
+        parent,
+        directories,
+        tronque,
+        erreur: None,
+    }
+}
+
 /// État d'une analyse des fichiers volumineux.
 #[derive(Default)]
 struct LargeFileScan {
     minimum_size_bytes: u64,
-    files: Vec<LargeFileDetails>,
+    maximum_files: usize,
+    /// Plus gros fichiers trouvés (taille, chemin), le plus petit en tête ; jamais plus de
+    /// `maximum_files` : la mémoire reste bornée même sans taille minimale.
+    files: BinaryHeap<Reverse<(u64, String)>>,
     /// Dossiers déjà parcourus, identifiés par (périphérique, inode).
     visited_directories: HashSet<(u64, u64)>,
     /// Fichiers déjà retenus, identifiés par (périphérique, inode).
@@ -720,9 +856,58 @@ fn file_identity(_metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
 }
 
 impl LargeFileScan {
+    /// Prépare une analyse.
+    fn new(
+        minimum_size_bytes: u64,
+        maximum_files: usize,
+        excluded_directories: HashSet<PathBuf>,
+    ) -> Self {
+        Self {
+            minimum_size_bytes,
+            maximum_files,
+            excluded_directories,
+            ..Self::default()
+        }
+    }
+
+    /// Fichiers retenus, du plus gros au plus petit.
+    fn into_files(self) -> Vec<LargeFileDetails> {
+        // Trié par `Reverse` croissant, donc par taille décroissante.
+        self.files
+            .into_sorted_vec()
+            .into_iter()
+            .map(|Reverse((size_bytes, path))| LargeFileDetails { path, size_bytes })
+            .collect()
+    }
+
     /// Indique si le dossier décrit par `metadata` n'a pas encore été parcouru, et le note.
     fn first_visit(&mut self, metadata: &std::fs::Metadata) -> bool {
         file_identity(metadata).map_or(true, |key| self.visited_directories.insert(key))
+    }
+
+    /// Retient un fichier s'il atteint la taille minimale et fait partie des plus gros.
+    fn consider_file(&mut self, path: &Path, metadata: &std::fs::Metadata) {
+        let size = metadata.len();
+        if size < self.minimum_size_bytes || self.maximum_files == 0 {
+            return;
+        }
+        if self.files.len() >= self.maximum_files
+            && self
+                .files
+                .peek()
+                .is_some_and(|Reverse((smallest, _))| size <= *smallest)
+        {
+            return;
+        }
+        // Un même fichier atteint par plusieurs chemins (lien physique) n'est retenu qu'une fois.
+        if !file_identity(metadata).is_none_or(|key| self.seen_files.insert(key)) {
+            return;
+        }
+        self.files
+            .push(Reverse((size, path.to_string_lossy().into_owned())));
+        if self.files.len() > self.maximum_files {
+            self.files.pop();
+        }
     }
 
     /// Parcourt récursivement un dossier.
@@ -783,13 +968,8 @@ impl LargeFileScan {
                 if self.first_visit(&metadata) {
                     self.visit_directory(&entry.path());
                 }
-            } else if metadata.len() >= self.minimum_size_bytes
-                && file_identity(&metadata).map_or(true, |key| self.seen_files.insert(key))
-            {
-                self.files.push(LargeFileDetails {
-                    path: entry.path().to_string_lossy().into_owned(),
-                    size_bytes: metadata.len(),
-                });
+            } else {
+                self.consider_file(&entry.path(), &metadata);
             }
         }
         true
@@ -1669,8 +1849,14 @@ fn normalize_mac(value: &str) -> Option<String> {
 }
 
 /// Active ou désactive à chaud les surveillances ; les tâches concernées sont réveillées
-/// immédiatement par le canal de configuration. `config.toml` n'est pas modifié.
-fn set_monitoring(state: &EngineState, disque: bool, reseau: bool) -> MessageEngineToClient {
+/// immédiatement par le canal de configuration. Le choix est enregistré dans `path`
+/// (`config.toml`) et conservé au redémarrage ; un échec d'enregistrement ne l'annule pas.
+fn set_monitoring(
+    state: &EngineState,
+    disque: bool,
+    reseau: bool,
+    path: &Path,
+) -> MessageEngineToClient {
     state.config.send_if_modified(|config| {
         let changed = config.activer_surveillance_disque != disque
             || config.activer_surveillance_reseau != reseau;
@@ -1679,18 +1865,32 @@ fn set_monitoring(state: &EngineState, disque: bool, reseau: bool) -> MessageEng
         changed
     });
     let label = |enabled: bool| if enabled { "activée" } else { "désactivée" };
-    println!(
-        "[Configuration] Surveillance disque {}, surveillance réseau {}",
+    let message = format!(
+        "Surveillance disque {}, surveillance réseau {}.",
         label(disque),
         label(reseau)
     );
+    println!("[Configuration] {message}");
+    if let Err(error) = save_config_flags(
+        path,
+        &[
+            ("activer_surveillance_disque", disque),
+            ("activer_surveillance_reseau", reseau),
+        ],
+    ) {
+        let message = format!(
+            "{message} Appliqué, mais enregistrement dans {} impossible : {error}",
+            path.display()
+        );
+        eprintln!("[Configuration] {message}");
+        return MessageEngineToClient::ActionResult {
+            success: false,
+            message,
+        };
+    }
     MessageEngineToClient::ActionResult {
         success: true,
-        message: format!(
-            "Surveillance disque {}, surveillance réseau {}.",
-            label(disque),
-            label(reseau)
-        ),
+        message: format!("{message} Enregistré."),
     }
 }
 
@@ -1715,7 +1915,18 @@ fn set_telegram_alerts(
         label(alerts.demarrage_arret)
     );
     println!("[Configuration] {message}");
-    if let Err(error) = save_telegram_alerts(path, alerts) {
+    if let Err(error) = save_config_flags(
+        path,
+        &[
+            ("alerte_seuil_disque_telegram", alerts.seuil_disque),
+            ("alerte_nouvel_appareil_telegram", alerts.nouvel_appareil),
+            (
+                "alerte_connexion_deconnexion_telegram",
+                alerts.connexion_deconnexion,
+            ),
+            ("alerte_demarrage_arret_telegram", alerts.demarrage_arret),
+        ],
+    ) {
         let message = format!(
             "{message} Appliqué, mais enregistrement dans {} impossible : {error}",
             path.display()
@@ -1732,11 +1943,12 @@ fn set_telegram_alerts(
     }
 }
 
-/// Écrit les réglages `alerte_*_telegram` dans le fichier de configuration, en conservant
-/// les autres réglages, les commentaires et la mise en forme (écriture puis renommage).
-fn save_telegram_alerts(
+/// Écrit des réglages booléens (surveillances, alertes Telegram) dans le fichier de
+/// configuration, en conservant les autres réglages, les commentaires et la mise en forme
+/// (écriture puis renommage).
+fn save_config_flags(
     path: &Path,
-    alerts: TelegramAlerts,
+    flags: &[(&str, bool)],
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let contents = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
@@ -1744,15 +1956,7 @@ fn save_telegram_alerts(
         Err(error) => return Err(error.into()),
     };
     let mut document: toml_edit::DocumentMut = contents.parse()?;
-    for (key, enabled) in [
-        ("alerte_seuil_disque_telegram", alerts.seuil_disque),
-        ("alerte_nouvel_appareil_telegram", alerts.nouvel_appareil),
-        (
-            "alerte_connexion_deconnexion_telegram",
-            alerts.connexion_deconnexion,
-        ),
-        ("alerte_demarrage_arret_telegram", alerts.demarrage_arret),
-    ] {
+    for &(key, enabled) in flags {
         match document.get_mut(key).and_then(|item| item.as_value_mut()) {
             // Remplace la valeur en gardant le commentaire éventuel en fin de ligne.
             Some(value) => {
@@ -1959,6 +2163,37 @@ async fn handle_client(
                 },
             }
         }
+        Ok(MessageClientToEngine::ScanDirectories { repertoires }) => {
+            let maximum_files = state.config.borrow().nombre_max_fichiers_volumineux;
+            match tokio::task::spawn_blocking(move || scan_directories(maximum_files, &repertoires))
+                .await
+            {
+                Ok(Ok(files)) => {
+                    state.snapshot.write().await.large_files = files.clone();
+                    MessageEngineToClient::LargeFilesSnapshot { files }
+                }
+                Ok(Err(error)) => MessageEngineToClient::ActionResult {
+                    success: false,
+                    message: format!("Échec de l'analyse des répertoires : {error}"),
+                },
+                Err(error) => MessageEngineToClient::ActionResult {
+                    success: false,
+                    message: format!("La tâche d'analyse a échoué : {error}"),
+                },
+            }
+        }
+        Ok(MessageClientToEngine::ListDirectory { path }) => {
+            let requested = path.clone();
+            tokio::task::spawn_blocking(move || list_directory(&requested))
+                .await
+                .unwrap_or_else(|error| MessageEngineToClient::DirectoryListing {
+                    path,
+                    parent: None,
+                    directories: Vec::new(),
+                    tronque: false,
+                    erreur: Some(format!("La lecture du répertoire a échoué : {error}")),
+                })
+        }
         Ok(MessageClientToEngine::UpdateConfig(config)) => match validate_config(&config) {
             Ok(()) => {
                 state.config.send_replace(config);
@@ -1973,7 +2208,7 @@ async fn handle_client(
             },
         },
         Ok(MessageClientToEngine::SetMonitoring { disque, reseau }) => {
-            set_monitoring(&state, disque, reseau)
+            set_monitoring(&state, disque, reseau, Path::new(CONFIG_PATH))
         }
         Ok(MessageClientToEngine::SetTelegramAlerts(alerts)) => {
             set_telegram_alerts(&state, alerts, Path::new(CONFIG_PATH))
@@ -2189,9 +2424,26 @@ mod tests {
         std::fs::remove_dir_all(&directory).expect("remove test directory");
     }
 
+    /// Chemin unique d'un fichier de configuration de test, dans le dossier temporaire.
+    /// Un compteur s'ajoute à l'heure : deux tests lancés en parallèle peuvent lire la même
+    /// heure (résolution d'une microseconde sous macOS).
+    fn temporary_config_path() -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "net-disk-monitor-config-test-{}-{unique}-{count}.toml",
+            std::process::id()
+        ))
+    }
+
     #[test]
-    /// Vérifie que l'activation à chaud modifie la configuration et notifie les tâches.
-    fn toggles_monitoring_at_runtime() {
+    /// Vérifie que l'activation à chaud modifie la configuration, notifie les tâches et
+    /// enregistre le choix dans le fichier de configuration sans perdre ses commentaires.
+    fn toggles_and_saves_monitoring_at_runtime() {
         let (config, mut receiver) = watch::channel(Config::default());
         let state = EngineState {
             snapshot: RwLock::new(Snapshot::default()),
@@ -2202,8 +2454,15 @@ mod tests {
             ui_clients: Default::default(),
         };
         receiver.mark_unchanged();
+        let path = temporary_config_path();
+        std::fs::write(
+            &path,
+            "# Commentaire conserve\nactiver_surveillance_disque = true # fin de ligne\n\
+             jeton_bot_telegram = \"secret\"\n",
+        )
+        .expect("write test config");
 
-        let response = set_monitoring(&state, false, true);
+        let response = set_monitoring(&state, false, true, &path);
 
         assert!(matches!(
             response,
@@ -2214,8 +2473,17 @@ mod tests {
         assert!(!current.activer_surveillance_disque);
         assert!(current.activer_surveillance_reseau);
 
-        set_monitoring(&state, false, true);
+        set_monitoring(&state, false, true, &path);
         assert!(!receiver.has_changed().expect("channel open"));
+
+        let saved = std::fs::read_to_string(&path).expect("read saved config");
+        std::fs::remove_file(&path).expect("remove test config");
+        assert!(saved.contains("# Commentaire conserve"));
+        assert!(saved.contains("activer_surveillance_disque = false # fin de ligne"));
+        assert!(saved.contains("jeton_bot_telegram = \"secret\""));
+        let reloaded: Config = toml::from_str(&saved).expect("parse saved config");
+        assert!(!reloaded.activer_surveillance_disque);
+        assert!(reloaded.activer_surveillance_reseau);
     }
 
     #[test]
@@ -2239,14 +2507,7 @@ mod tests {
             demarrage_arret: true,
         };
 
-        let unique = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("system clock")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "net-disk-monitor-config-test-{}-{unique}.toml",
-            std::process::id()
-        ));
+        let path = temporary_config_path();
         std::fs::write(
             &path,
             "# Commentaire conserve\njeton_bot_telegram = \"secret\"\n\
@@ -2481,10 +2742,7 @@ Neighbor                Linklayer Address Expire(O) Expire(I)          Netif Ref
             .expect("create hard link");
         std::fs::write(directory.join("small.bin"), b"x").expect("create small file");
 
-        let mut scan = super::LargeFileScan {
-            minimum_size_bytes: 1024,
-            ..Default::default()
-        };
+        let mut scan = super::LargeFileScan::new(1024, 100, Default::default());
         assert!(scan.visit_directory(&directory));
         assert!(!scan.visit_directory(&directory.join("absent")));
         assert_eq!(scan.files.len(), 1);
@@ -2506,14 +2764,105 @@ Neighbor                Linklayer Address Expire(O) Expire(I)          Netif Ref
         std::fs::write(directory.join("a.bin"), vec![0u8; 2048]).expect("create file");
         std::fs::write(directory.join("autre_disque/b.bin"), vec![0u8; 2048]).expect("create file");
 
-        let mut scan = super::LargeFileScan {
-            minimum_size_bytes: 1024,
-            excluded_directories: [directory.join("autre_disque")].into_iter().collect(),
-            ..Default::default()
-        };
+        let mut scan = super::LargeFileScan::new(
+            1024,
+            100,
+            [directory.join("autre_disque")].into_iter().collect(),
+        );
         assert!(scan.visit_directory(&directory));
-        assert_eq!(scan.files.len(), 1);
-        assert!(scan.files[0].path.ends_with("a.bin"));
+        let files = scan.into_files();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].path.ends_with("a.bin"));
+        std::fs::remove_dir_all(&directory).expect("remove test directory");
+    }
+
+    #[test]
+    /// Vérifie que l'analyse par répertoire n'a pas de taille minimale, garde les plus gros
+    /// fichiers dans la limite demandée et ignore un répertoire contenu dans un autre.
+    fn scans_directories_without_minimum_size() {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "net-disk-monitor-dir-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(directory.join("sub")).expect("create test directories");
+        std::fs::write(directory.join("tiny.bin"), b"x").expect("create file");
+        std::fs::write(directory.join("medium.bin"), vec![0u8; 20]).expect("create file");
+        std::fs::write(directory.join("sub/large.bin"), vec![0u8; 300]).expect("create file");
+        let root = directory.to_string_lossy().into_owned();
+        let sub = directory.join("sub").to_string_lossy().into_owned();
+
+        let files = super::scan_directories(10, &[sub.clone(), root.clone()]).expect("scan");
+        let sizes: Vec<u64> = files.iter().map(|file| file.size_bytes).collect();
+        assert_eq!(sizes, [300, 20, 1]);
+
+        let files = super::scan_directories(2, std::slice::from_ref(&root)).expect("scan");
+        assert_eq!(files.len(), 2);
+        assert!(files[0].path.ends_with("large.bin"));
+        assert!(files[1].path.ends_with("medium.bin"));
+
+        assert!(super::scan_directories(10, &[]).is_err());
+        assert!(super::scan_directories(10, &["relatif".to_owned()]).is_err());
+        let file = directory.join("tiny.bin").to_string_lossy().into_owned();
+        assert!(super::scan_directories(10, &[file]).is_err());
+        std::fs::remove_dir_all(&directory).expect("remove test directory");
+    }
+
+    #[test]
+    /// Vérifie la liste des sous-répertoires : fichiers écartés, parent renseigné.
+    fn lists_subdirectories() {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "net-disk-monitor-list-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(directory.join("b")).expect("create directory");
+        std::fs::create_dir_all(directory.join("A")).expect("create directory");
+        std::fs::write(directory.join("file.txt"), b"x").expect("create file");
+        let path = directory.to_string_lossy().into_owned();
+
+        match super::list_directory(&path) {
+            MessageEngineToClient::DirectoryListing {
+                path: listed,
+                parent,
+                directories,
+                tronque,
+                erreur,
+            } => {
+                assert_eq!(erreur, None);
+                assert_eq!(listed, path);
+                assert!(parent.is_some());
+                assert!(!tronque);
+                assert_eq!(directories.len(), 2);
+                assert!(directories[0].ends_with("A"));
+                assert!(directories[1].ends_with("b"));
+            }
+            _ => panic!("liste attendue"),
+        }
+        assert!(matches!(
+            super::list_directory("relatif"),
+            MessageEngineToClient::DirectoryListing {
+                erreur: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            super::list_directory(&directory.join("absent").to_string_lossy()),
+            MessageEngineToClient::DirectoryListing {
+                erreur: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            super::list_directory(""),
+            MessageEngineToClient::DirectoryListing { parent: None, .. }
+        ));
         std::fs::remove_dir_all(&directory).expect("remove test directory");
     }
 

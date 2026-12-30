@@ -1,5 +1,5 @@
 [package]
-name = "ui"
+name = "NetDisk-ui"
 version.workspace = true
 edition.workspace = true
 
@@ -10,4 +10,6 @@ serde_json.workspace = true
 eframe = "0.31"
 egui_extras = "0.31"
 toml.workspace = true
+# Modification de config.toml (liste des moteurs) en conservant commentaires et mise en forme
+toml_edit = "0.22"
 reqwest.workspace = true

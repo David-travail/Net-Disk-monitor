@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "NetDisk-ui"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "eframe",
+ "egui_extras",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "toml",
+ "toml_edit 0.22.27",
+]
+
+[[package]]
 name = "ab_glyph"
 version = "0.2.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3893,19 +3907,6 @@ dependencies = [
  "memoffset",
  "tempfile",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "ui"
-version = "0.1.0"
-dependencies = [
- "common",
- "eframe",
- "egui_extras",
- "reqwest",
- "serde_json",
- "tokio",
- "toml",
 ]
 
 [[package]]

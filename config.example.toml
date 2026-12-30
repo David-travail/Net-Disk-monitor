@@ -41,9 +41,21 @@ nombre_max_fichiers_volumineux = 100
 # Ecoute TCP du moteur. Garder 127.0.0.1 pour un acces sur cette machine uniquement.
 adresse_ecoute_moteur = "127.0.0.1:7878"
 
-# Adresse utilisee par l'IHM pour joindre le moteur.
-# Pour un moteur distant, renseigner ici son adresse IP et son port.
+# Adresse utilisee par l'IHM pour joindre le moteur, si la liste moteurs ci-dessous
+# est vide ou absente. Pour un moteur distant, renseigner son adresse IP et son port.
 adresse_moteur = "127.0.0.1:7878"
+
+# Moteurs affiches par l'IHM, un onglet chacun. La liste se gere aussi depuis l'IHM
+# (bouton "Ajouter un moteur", clic droit sur un onglet) qui l'enregistre ici.
+# Le port 7878 est utilise si l'adresse n'en precise pas.
+#moteurs = [
+#    { nom = "Ce Mac", adresse = "127.0.0.1:7878" },
+#    { nom = "Pi du salon", adresse = "192.168.1.128:7878" },
+#]
+
+# Apparence de l'IHM : nuit, clair, console ou laterale (barre laterale des moteurs).
+# Se change aussi depuis l'IHM (menu "Apparence"), qui l'enregistre ici.
+theme_ihm = "nuit"
 
 # Actualisation de l'IHM et dimensions initiales/minimales de sa fenetre.
 intervalle_actualisation_ihm_secondes = 3

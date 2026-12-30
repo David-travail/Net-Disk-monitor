@@ -49,3 +49,6 @@ Desktop.ini
 # Noms personnalises des appareils (propres a chaque installation)
 noms_appareils.toml
 noms_appareils.toml.tmp
+
+# Application macOS générée par macos/creer_app_mac.sh
+/dist/

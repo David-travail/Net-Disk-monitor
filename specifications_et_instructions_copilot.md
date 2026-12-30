@@ -19,7 +19,7 @@ L'application repose sur le modèle **Client / Serveur (Moteur + IHM)** :
 ### A. Scrutation de l'Occupation Disque (`disk_monitor`)
 * **Surveillance continue :** Évalue l'espace libre et utilisé des partitions système à intervalle paramétrable.
 * **Alertes Telegram :** Émet une alerte automatique via l'API Telegram Bot dès que l'occupation dépasse un seuil paramétrable (ex: 85% ou 90%).
-* **Suppression ciblée de fichiers :** Offre à l'utilisateur (via l'IHM) la possibilité d'analyser les disques, puis de sélectionner et supprimer un ou plusieurs fichiers volumineux directement depuis l'application. L'utilisateur choisit le ou les disques à analyser ; un disque est parcouru sans descendre dans les autres disques montés à l'intérieur. Seuls les fichiers réguliers issus de la dernière analyse peuvent être supprimés (pas de dossiers).
+* **Suppression ciblée de fichiers :** Offre à l'utilisateur (via l'IHM) la possibilité d'analyser les disques, puis de sélectionner et supprimer un ou plusieurs fichiers volumineux directement depuis l'application. L'utilisateur choisit le ou les disques à analyser ; un disque est parcouru sans descendre dans les autres disques montés à l'intérieur. Il peut aussi analyser des répertoires précis, choisis en parcourant les dossiers de la machine du moteur : cette analyse n'applique pas de taille minimale (seul le nombre de résultats est limité). Seuls les fichiers réguliers issus de la dernière analyse peuvent être supprimés (pas de dossiers).
 
 ### B. Scrutation du Réseau Local (`network_monitor`)
 * **Détection d'appareils :** Scanne périodiquement le réseau local (intervalle paramétrable) à la recherche de nouvelles machines ou adresses IP/MAC connectées. Seules les interfaces physiques sont balayées (VPN et interfaces virtuelles exclus). Sous macOS, les entrées ARP expirées sont écartées (`arp -anx`). Un appareil est déclaré déconnecté après `scans_manques_avant_deconnexion` scans sans réponse.
@@ -29,14 +29,14 @@ L'application repose sur le modèle **Client / Serveur (Moteur + IHM)** :
 
 ### C. Gestion Dynamique des Tâches & Configuration
 * **Tâches modulaires :** Le moteur est lancé avec les deux tâches activées par défaut.
-* **Activation/Désactivation à chaud :** Possibilité de désactiver l'une des tâches, les deux, ou de réactiver à la demande via les cases à cocher de l'IHM (message `SetMonitoring`). Ce changement n'est pas enregistré dans `config.toml`.
+* **Activation/Désactivation à chaud :** Possibilité de désactiver l'une des tâches, les deux, ou de réactiver à la demande via les cases à cocher de l'IHM (message `SetMonitoring`). Ce changement est enregistré dans le `config.toml` du moteur concerné (`activer_surveillance_disque`, `activer_surveillance_reseau`, commentaires conservés) et conservé à son redémarrage. Avec plusieurs moteurs, chacun a ses propres réglages de surveillance et d'alertes Telegram (identifiants compris) ; l'IHM agit sur le moteur de l'onglet affiché.
 
 ---
 
 ## 3. Stack Technique & Crates Rust
 
 * **Langage & Standard :** Rust 2021 Edition.
-* **Architecture :** Cargo Workspace (`engine`, `common`, `ui`).
+* **Architecture :** Cargo Workspace (`engine`, `common`, `NetDisk-ui`).
 * **Runtime Asynchrone :** `tokio` (multithreading et boucles de scrutation).
 * **Information Système & Disques :** `sysinfo` (multi-plateforme Linux/Windows/macOS).
 * **Envoi d'alertes Telegram :** `reqwest` / API HTTP Telegram Bot.
@@ -63,7 +63,7 @@ net_disk_monitor/
 │   ├── Cargo.toml
 │   └── src/
 │       └── main.rs
-└── ui/                         # Crate Interface Client (CLI / TUI / GUI)
+└── NetDisk-ui/                 # Crate Interface Client (CLI / TUI / GUI)
     ├── Cargo.toml
     └── src/
         └── main.rs
@@ -102,6 +102,7 @@ pub struct Config {
     // Réseau moteur / IHM
     pub adresse_ecoute_moteur: String,
     pub adresse_moteur: String,
+    pub moteurs: Vec<EngineEntry>, // { nom, adresse } : un onglet par moteur dans l'IHM
     // IHM
     pub intervalle_actualisation_ihm_secondes: u64,
     pub largeur_fenetre_ihm: f32,

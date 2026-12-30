@@ -36,6 +36,10 @@ pub struct Config {
     pub nombre_max_fichiers_volumineux: usize,
     pub adresse_ecoute_moteur: String,
     pub adresse_moteur: String,
+    /// Moteurs affichés par l'IHM, un onglet chacun. Vide : seul `adresse_moteur` est utilisé.
+    pub moteurs: Vec<EngineEntry>,
+    /// Apparence de l'IHM : `nuit`, `clair`, `console` ou `laterale`.
+    pub theme_ihm: String,
     pub intervalle_actualisation_ihm_secondes: u64,
     pub largeur_fenetre_ihm: f32,
     pub hauteur_fenetre_ihm: f32,
@@ -68,6 +72,8 @@ impl Default for Config {
             nombre_max_fichiers_volumineux: 100,
             adresse_ecoute_moteur: "127.0.0.1:7878".to_owned(),
             adresse_moteur: "127.0.0.1:7878".to_owned(),
+            moteurs: Vec::new(),
+            theme_ihm: "nuit".to_owned(),
             intervalle_actualisation_ihm_secondes: 3,
             largeur_fenetre_ihm: 900.0,
             hauteur_fenetre_ihm: 760.0,
@@ -75,6 +81,14 @@ impl Default for Config {
             hauteur_min_fenetre_ihm: 520.0,
         }
     }
+}
+
+/// Moteur connu de l'IHM : nom affiché dans son onglet et adresse `hôte:port`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct EngineEntry {
+    pub nom: String,
+    pub adresse: String,
 }
 
 /// Événements qui déclenchent un message Telegram, modifiables à chaud depuis l'IHM.
@@ -172,11 +186,21 @@ pub enum MessageClientToEngine {
     ScanLargeFiles {
         disques: Vec<String>,
     },
+    /// Recherche les plus gros fichiers des répertoires indiqués (chemins absolus sur la
+    /// machine du moteur), sans taille minimale ; seul le nombre de résultats est limité.
+    ScanDirectories {
+        repertoires: Vec<String>,
+    },
+    /// Liste les sous-répertoires d'un répertoire de la machine du moteur, pour choisir
+    /// les répertoires à analyser ; un chemin vide liste les disques (points de montage).
+    ListDirectory {
+        path: String,
+    },
     DeleteFiles {
         paths: Vec<String>,
     },
     UpdateConfig(Config),
-    /// Active ou désactive à chaud les surveillances, sans modifier `config.toml`.
+    /// Active ou désactive à chaud les surveillances et les enregistre dans `config.toml`.
     SetMonitoring {
         disque: bool,
         reseau: bool,
@@ -219,6 +243,20 @@ pub enum MessageEngineToClient {
     },
     LargeFilesSnapshot {
         files: Vec<LargeFileDetails>,
+    },
+    /// Réponse à `ListDirectory`.
+    DirectoryListing {
+        /// Répertoire listé (vide : liste des disques).
+        path: String,
+        /// Répertoire parent, `None` à la racine d'un disque ou pour la liste des disques.
+        parent: Option<String>,
+        /// Chemins complets des sous-répertoires, triés par nom.
+        directories: Vec<String>,
+        /// La liste a été tronquée à `MAX_DIRECTORY_ENTRIES` entrées.
+        tronque: bool,
+        /// Lecture impossible (chemin invalide, droits…) : `directories` est alors vide.
+        #[serde(default)]
+        erreur: Option<String>,
     },
     FilesDeleted {
         success: bool,
@@ -277,6 +315,12 @@ impl DeviceDetails {
             .unwrap_or(false)
     }
 }
+
+/// Nombre maximal de sous-répertoires renvoyés par `ListDirectory`.
+pub const MAX_DIRECTORY_ENTRIES: usize = 5000;
+
+/// Nombre maximal de répertoires dans une demande `ScanDirectories`.
+pub const MAX_SCAN_DIRECTORIES: usize = 100;
 
 /// Longueur maximale d'un nom personnalisé d'appareil, en caractères.
 pub const MAX_ALIAS_CHARS: usize = 64;
@@ -375,6 +419,32 @@ mod tests {
         assert!(matches!(
             decoded,
             MessageClientToEngine::ScanLargeFiles { disques } if disques == ["/"]
+        ));
+
+        let directories_request = MessageClientToEngine::ScanDirectories {
+            repertoires: vec!["/home/pi".to_owned()],
+        };
+        let encoded = serde_json::to_string(&directories_request).expect("serialize request");
+        let decoded: MessageClientToEngine =
+            serde_json::from_str(&encoded).expect("deserialize request");
+        assert!(matches!(
+            decoded,
+            MessageClientToEngine::ScanDirectories { repertoires } if repertoires == ["/home/pi"]
+        ));
+
+        let listing = MessageEngineToClient::DirectoryListing {
+            path: "/home".to_owned(),
+            parent: Some("/".to_owned()),
+            directories: vec!["/home/pi".to_owned()],
+            tronque: false,
+            erreur: None,
+        };
+        let encoded = serde_json::to_string(&listing).expect("serialize listing");
+        let decoded: MessageEngineToClient =
+            serde_json::from_str(&encoded).expect("deserialize listing");
+        assert!(matches!(
+            decoded,
+            MessageEngineToClient::DirectoryListing { directories, .. } if directories.len() == 1
         ));
 
         let toggle_request = MessageClientToEngine::SetMonitoring {

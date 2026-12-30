@@ -47,7 +47,7 @@ hauteur_min_fenetre_ihm = 520.0
 
 Les intervalles et délais sont exprimés en secondes et doivent être supérieurs à zéro. Le seuil doit être compris entre 0 et 100. La taille minimale des fichiers est exprimée en Mio ; le nombre de résultats est limité à 10 000. Telegram est désactivé si les deux identifiants sont vides ; renseignez-les ensemble pour activer les alertes. Avec `alerte_nouvel_appareil_telegram = true`, un message Telegram est aussi envoyé quand un appareil jamais vu depuis le démarrage du moteur apparaît sur le réseau (les appareils présents au premier scan ne déclenchent pas d'alerte). Le moteur et l'IHM lisent `config.toml` au démarrage : redémarrez les programmes concernés après une modification. Si le fichier est absent, le moteur le crée avec toutes les valeurs par défaut.
 
-Par défaut, le moteur n'écoute que sur `127.0.0.1`. Pour connecter une IHM depuis une autre machine, configurez l'adresse d'écoute du moteur sur une interface réseau appropriée et définissez `adresse_moteur` avec l'adresse correspondante dans la configuration de l'IHM. L'interface TCP ne fournit pas d'authentification ; ne l'exposez pas à un réseau non fiable.
+Par défaut, le moteur n'écoute que sur `127.0.0.1`. Pour connecter une IHM depuis une autre machine, configurez l'adresse d'écoute du moteur sur une interface réseau appropriée et ajoutez son adresse dans l'IHM (voir « Connecter l'IHM à un ou plusieurs moteurs »). L'interface TCP ne fournit pas d'authentification ; ne l'exposez pas à un réseau non fiable.
 
 ## Lancer le serveur seul
 
@@ -76,14 +76,14 @@ Pour arrêter le moteur, faites `Ctrl+C` dans ce terminal.
 2. Ouvrez un second terminal à la racine du projet et lancez le client :
 
    ```powershell
-   cargo run -p ui
+   cargo run -p NetDisk-ui
    ```
 
-Le client ouvre une fenêtre graphique qui affiche l'occupation des disques et les appareils présents dans la table ARP. Dans le bloc « Fichiers volumineux », cochez le ou les disques à analyser (boutons « Tous » / « Aucun » pour aller plus vite), puis lancez l'analyse : elle recherche les fichiers selon `taille_min_fichier_volumineux_mio` (au maximum `nombre_max_fichiers_volumineux` résultats). Un disque est analysé sans descendre dans les autres disques montés à l'intérieur (par exemple une clé USB sous `/Volumes`), qui ne sont analysés que s'ils sont cochés. Lorsqu'un disque dépasse le seuil d'alerte, seuls les disques concernés sont analysés automatiquement ; sélectionnez ensuite les fichiers à supprimer et confirmez l'action. Le bouton « Effacer la liste » masque les résultats (sans supprimer aucun fichier) pour repartir de zéro avant une nouvelle analyse. Le nom des appareils est découvert automatiquement : le moteur interroge chaque appareil en mDNS (Bonjour/Avahi : Mac, iPhone, imprimantes, box, Linux…), puis par DNS inverse. Les appareils qui ne répondent à aucune des deux méthodes (certaines caméras, prises connectées…) restent sans nom : cliquez sur ✏ (ou double-cliquez sur le nom) pour leur en donner un. Ce nom personnalisé est associé à l'adresse MAC, enregistré par le moteur dans `noms_appareils.toml` et utilisé dans l'IHM, la console, `network_events.log` et les alertes Telegram. Une adresse MAC « privée » (aléatoire, fréquente sur les téléphones) est signalée au survol : si l'appareil en change, le nom ne le suit pas.
+Le client ouvre une fenêtre graphique qui affiche l'occupation des disques et les appareils présents dans la table ARP. Dans le bloc « Fichiers volumineux », cochez le ou les disques à analyser (boutons « Tous » / « Aucun » pour aller plus vite), puis lancez l'analyse : elle recherche les fichiers selon `taille_min_fichier_volumineux_mio` (au maximum `nombre_max_fichiers_volumineux` résultats). Un disque est analysé sans descendre dans les autres disques montés à l'intérieur (par exemple une clé USB sous `/Volumes`), qui ne sont analysés que s'ils sont cochés. Pour cibler des dossiers précis, choisissez « Par répertoire », puis « Ajouter… » : une fenêtre parcourt les répertoires **de la machine du moteur** (bouton « + » ou « Ajouter ce répertoire », saisie directe d'un chemin absolu possible), et la fenêtre reste ouverte pour en ajouter plusieurs. L'analyse par répertoire n'applique pas `taille_min_fichier_volumineux_mio` : tous les fichiers sont pris en compte et seuls les `nombre_max_fichiers_volumineux` plus volumineux sont affichés ; les disques montés à l'intérieur d'un répertoire choisi sont parcourus. La liste des répertoires choisis n'est pas conservée après la fermeture de l'IHM. Lorsqu'un disque dépasse le seuil d'alerte, seuls les disques concernés sont analysés automatiquement ; sélectionnez ensuite les fichiers à supprimer et confirmez l'action. Le bouton « Effacer la liste » masque les résultats (sans supprimer aucun fichier) pour repartir de zéro avant une nouvelle analyse. Le nom des appareils est découvert automatiquement : le moteur interroge chaque appareil en mDNS (Bonjour/Avahi : Mac, iPhone, imprimantes, box, Linux…), puis par DNS inverse. Les appareils qui ne répondent à aucune des deux méthodes (certaines caméras, prises connectées…) restent sans nom : cliquez sur ✏ (ou double-cliquez sur le nom) pour leur en donner un. Ce nom personnalisé est associé à l'adresse MAC, enregistré par le moteur dans `noms_appareils.toml` et utilisé dans l'IHM, la console, `network_events.log` et les alertes Telegram. Une adresse MAC « privée » (aléatoire, fréquente sur les téléphones) est signalée au survol : si l'appareil en change, le nom ne le suit pas.
 
 La machine sur laquelle tourne le moteur apparaît en tête de la liste avec l'état « cette machine » ; elle n'est jamais signalée comme connectée ou déconnectée. Sous macOS, sa vraie adresse MAC n'est lisible que dans la table ARP : si elle reste vide (« — »), lancez le moteur avec `sudo`. **Sous macOS, le moteur doit être lancé avec `sudo`** (`sudo cargo run -p engine` ou `sudo ./engine`) : sans les droits administrateur, la table ARP lue est vide, aucun appareil n'est détecté et aucune notification de connexion/déconnexion n'est envoyée. Le moteur le signale alors par un avertissement dans sa console et dans le bloc « Appareils du réseau local » de l'IHM. Sous Linux (Raspberry Pi), `sudo` n'est pas nécessaire.
 
-La section « Appareils du réseau local » indique pour chaque appareil s'il est connecté ou s'il ne répond plus depuis un ou plusieurs scans ; la section « Mouvements récents » liste les dernières connexions et déconnexions, la plus récente en premier. Les cases « Surveillance disque » et « Surveillance réseau » de l'en-tête activent ou désactivent ces tâches à chaud ; ce choix est perdu au redémarrage du moteur, qui reprend les valeurs de `config.toml`. Le menu « Alertes Telegram » de l'en-tête permet de cocher les événements qui envoient un message Telegram (seuil d'occupation disque, nouvel appareil, connexion/déconnexion, démarrage/arrêt) ; ce choix est appliqué immédiatement et enregistré dans le `config.toml` du moteur (réglages `alerte_*_telegram`, commentaires conservés), il est donc conservé au redémarrage. Les données de statut sont actualisées selon `intervalle_actualisation_ihm_secondes`. Si le moteur ne répond pas, un message d'erreur s'affiche dans la fenêtre et le client continue de réessayer.
+La section « Appareils du réseau local » indique pour chaque appareil s'il est connecté ou s'il ne répond plus depuis un ou plusieurs scans ; la section « Mouvements récents » liste les dernières connexions et déconnexions, la plus récente en premier. Les cases « Surveillance disque » et « Surveillance réseau » de l'en-tête activent ou désactivent ces tâches à chaud ; ce choix est enregistré dans le `config.toml` du moteur (réglages `activer_surveillance_disque` et `activer_surveillance_reseau`, commentaires conservés), il est donc conservé au redémarrage. Les blocs d'une surveillance désactivée sont masqués : sans surveillance disque, le bloc « Occupation des disques » disparaît (le bloc « Fichiers volumineux » reste disponible pour une analyse manuelle) ; sans surveillance réseau, les blocs « Appareils du réseau local » et « Mouvements récents » disparaissent et les blocs restants occupent toute la largeur. Le menu « Alertes Telegram » de l'en-tête permet de cocher les événements qui envoient un message Telegram (seuil d'occupation disque, nouvel appareil, connexion/déconnexion, démarrage/arrêt) ; ce choix est appliqué immédiatement et enregistré dans le `config.toml` du moteur (réglages `alerte_*_telegram`, commentaires conservés), il est donc conservé au redémarrage. Les données de statut sont actualisées selon `intervalle_actualisation_ihm_secondes`. Si le moteur ne répond pas, un message d'erreur s'affiche dans la fenêtre et le client continue de réessayer.
 
 Le pied de la fenêtre affiche la charge CPU (en pourcentage de la capacité totale de la machine, tous cœurs confondus) et la mémoire consommées par le processus moteur lui-même, mesurées toutes les 5 secondes.
 
@@ -92,6 +92,30 @@ Les messages Telegram du moteur passent par une file d'envoi : ils partent un pa
 Avec la case « Démarrage / arrêt » (`alerte_demarrage_arret_telegram = true`), le moteur envoie un message à son démarrage et à son arrêt (`Ctrl+C`), ainsi qu'à la connexion et à la déconnexion de chaque IHM. C'est le moteur qui détecte les IHM : une IHM est « connectée » à sa première demande d'état, « fermée » quand on ferme sa fenêtre, et « déconnectée » si elle ne donne plus de nouvelles pendant trois intervalles d'actualisation plus 10 secondes (fermeture brutale, réseau coupé). L'IHM n'a donc pas besoin des identifiants Telegram. Fermer le terminal du moteur au lieu de faire `Ctrl+C` l'arrête sans message.
 
 Le client peut être démarré même si le serveur n'est pas encore lancé : la fenêtre indique l'erreur de connexion et réessaie automatiquement. Arrêtez le moteur avec `Ctrl+C` dans le premier terminal et fermez la fenêtre du client normalement.
+
+## macOS : lancer l'IHM d'un double-clic
+
+Le script `macos/creer_app_mac.sh` construit une application `NetDiskMonitor.app` qui ouvre l'IHM sans terminal :
+
+```bash
+./macos/creer_app_mac.sh              # crée dist/NetDiskMonitor.app
+./macos/creer_app_mac.sh --installer  # idem, et la copie dans ~/Applications (Launchpad)
+```
+
+Lancez-la d'un double-clic dans le Finder ou avec `open dist/NetDiskMonitor.app` ; vous pouvez la garder dans le Dock. Au premier lancement, l'application copie le `config.toml` du projet (ou `config.example.toml` s'il est absent) dans `~/Library/Application Support/NetDiskMonitor/config.toml` : c'est ce fichier que l'IHM lit ensuite. Les moteurs ajoutés depuis l'IHM y sont enregistrés (liste `moteurs`) ; modifiez-le à la main pour changer par exemple la taille de la fenêtre, puis relancez l'application ; inutile de la reconstruire. Relancez le script après une modification du code de l'IHM.
+
+L'application ne lance que l'IHM : le moteur doit tourner par ailleurs (`sudo cargo run -p engine` sur le Mac, ou sur le Pi).
+
+## Paquets d'installation (dossier `dist/`)
+
+```bash
+./macos/creer_dmg.sh               # dist/NetDiskMonitor-<version>.dmg (IHM macOS)
+./linux/creer_paquet_moteur.sh     # dist/netdiskmonitor-moteur-linux-arm64.tar.gz (moteur, Raspberry Pi)
+./linux/creer_paquet_moteur.sh x86_64   # idem pour un PC Linux 64 bits
+```
+
+- **DMG macOS** : contient `NetDiskMonitor.app` universelle (Apple Silicon et Intel), un raccourci vers Applications (installation par glisser-déposer) et un `LISEZMOI.txt`. La configuration embarquée reprend le `config.toml` du projet **sans les identifiants Telegram** (seul le moteur les utilise). L'application n'est signée qu'« ad hoc » : au premier lancement sur un autre Mac, clic droit → « Ouvrir ».
+- **Paquet Linux du moteur** : archive du dossier `netdiskmonitor/` (`engine`, `moteur.sh`, `config.example.toml`, `LISEZMOI.txt`), compilée avec `cargo-zigbuild` pour glibc 2.36 ou plus récente. Elle ne contient pas de `config.toml` : l'extraire par-dessus une installation existante (`tar -xzf netdiskmonitor-moteur-linux-arm64.tar.gz -C ~`) met à jour le moteur sans toucher à sa configuration.
 
 ## Compiler sans lancer
 
@@ -111,14 +135,14 @@ La compilation croisée utilise `cargo-zigbuild` (installation unique : `brew in
 cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36
 ```
 
-Les exécutables `engine` et `ui` sont produits dans `target/aarch64-unknown-linux-gnu/release/`. Ils nécessitent un Linux 64 bits (ARM64) avec glibc 2.36 ou plus récente, par exemple Raspberry Pi OS Bookworm 64 bits.
+Les exécutables `engine` (moteur) et `NetDisk-ui` (IHM) sont produits dans `target/aarch64-unknown-linux-gnu/release/`. Ils nécessitent un Linux 64 bits (ARM64) avec glibc 2.36 ou plus récente, par exemple Raspberry Pi OS Bookworm 64 bits.
 
 ### Copier sur le Pi
 
 ```bash
 ssh pi@<ip-du-pi> mkdir -p netdiskmonitor
 scp target/aarch64-unknown-linux-gnu/release/engine \
-    target/aarch64-unknown-linux-gnu/release/ui \
+    target/aarch64-unknown-linux-gnu/release/NetDisk-ui \
     config.toml pi@<ip-du-pi>:netdiskmonitor/
 ```
 
@@ -128,7 +152,7 @@ Les programmes lisent `config.toml` et écrivent leurs journaux (`network_events
 
 ```bash
 cd ~/netdiskmonitor
-chmod +x engine ui     # une seule fois, si les droits d'exécution ont été perdus
+chmod +x engine NetDisk-ui     # une seule fois, si les droits d'exécution ont été perdus
 ./engine
 ```
 
@@ -136,13 +160,15 @@ Pour lancer l'IHM sur le Pi, ouvrez un second terminal depuis le bureau du Pi (l
 
 ```bash
 cd ~/netdiskmonitor
-./ui
+./NetDisk-ui
 ```
 
 Pour laisser le moteur tourner après la fermeture de la fenêtre ou de la session SSH, utilisez le script `moteur.sh`, à copier une fois à côté de l'exécutable :
 
 ```bash
 scp moteur.sh pi@<ip-du-pi>:netdiskmonitor/
+ou 
+rsync -av --rsync-path="sudo rsync" target/aarch64-unknown-linux-gnu/release/FICHIERouEXE pi5:/srv/NetDiskMonitor
 ```
 
 Puis, sur le Pi :
@@ -157,13 +183,27 @@ Puis, sur le Pi :
 
 Le script se place lui-même dans son dossier, peut être lancé depuis n'importe où et refuse de démarrer un second moteur. La sortie du moteur est écrite dans `engine.log` (celle du lancement précédent est conservée dans `engine.log.1`), le PID dans `engine.pid`. `stop` envoie SIGTERM : le moteur s'arrête proprement, avec le message Telegram d'arrêt, et le script attend jusqu'à 40 secondes avant de forcer l'arrêt.
 
-## Connecter l'IHM au moteur d'une machine distante
+## Apparence de l'IHM
 
-L'IHM se connecte à l'adresse `adresse_moteur` de **son** `config.toml`, ou à l'adresse donnée en argument, qui est prioritaire :
+Le menu « Apparence » (en haut à droite, ou en bas de la barre latérale) propose quatre thèmes ; le choix s'applique tout de suite et est enregistré dans le `config.toml` de l'IHM (`theme_ihm`) :
+
+- **Nuit** (par défaut) : thème sombre à accent turquoise, rangée de chiffres clés (disque le plus plein, appareils connectés, mouvements, état de Telegram) et interrupteurs pour les surveillances.
+- **Clair** : cartes blanches sur fond gris clair, un anneau d'occupation par disque.
+- **Console** : police à chasse fixe, noir et vert, barres de disque en caractères `█░` et pied de fenêtre vert.
+- **Barre latérale** : les moteurs sont présentés dans une colonne à gauche, chacun avec son état, son disque le plus plein et son nombre d'appareils ; la barre de chaque disque porte un trait au niveau du seuil d'alerte.
+
+## Connecter l'IHM à un ou plusieurs moteurs
+
+L'IHM peut suivre plusieurs moteurs à la fois (par exemple ce Mac et un ou plusieurs Raspberry Pi) : chaque moteur a son onglet, sous l'en-tête. Chaque moteur garde ses propres réglages, enregistrés sur sa machine : surveillances disque et réseau, alertes Telegram et identifiants Telegram (chaque moteur envoie ses messages avec son propre bot ou chat). Le nom du moteur concerné est rappelé en tête de la barre. La pastille devant le nom indique son état : vert connecté, orange disque au-delà du seuil, rouge injoignable, gris connexion en cours. Tous les moteurs sont interrogés en permanence, même quand leur onglet n'est pas affiché : chacun voit l'IHM connectée et l'analyse automatique au seuil fonctionne partout. Les cases de surveillance, le menu « Alertes Telegram » et le pied de fenêtre concernent le moteur de l'onglet affiché.
+
+- **Ajouter** : bouton « ＋ Ajouter un moteur », puis saisir l'adresse (`192.168.1.50`, `192.168.1.50:7878`, `pi.local`… ; port 7878 si absent) et un nom facultatif.
+- **Modifier** ou **retirer** : clic droit sur l'onglet, ou sur la carte du moteur avec le thème Barre latérale (double-clic pour modifier). Il faut garder au moins un moteur.
+
+La liste est enregistrée immédiatement dans le `config.toml` **de l'IHM** (clé `moteurs`, commentaires conservés ; pour l'application Mac : `~/Library/Application Support/NetDiskMonitor/config.toml`) et rouverte au lancement suivant. Si cette liste est absente ou vide, l'IHM utilise `adresse_moteur`. Les adresses données en argument sont prioritaires sur la liste, sans la modifier tant que vous ne changez rien depuis l'IHM :
 
 ```bash
-cargo run -p ui -- 192.168.1.50:7878   # depuis les sources
-./ui 192.168.1.50:7878                 # exécutable compilé (Linux/macOS)
+cargo run -p NetDisk-ui -- 192.168.1.50:7878 192.168.1.51   # depuis les sources
+./NetDisk-ui 192.168.1.50:7878                      # exécutable compilé (Linux/macOS)
 ```
 
 Exemple complet : moteur sur le Pi (`192.168.1.50`), IHM sur un Mac ou un PC.
@@ -184,7 +224,7 @@ Exemple complet : moteur sur le Pi (`192.168.1.50`), IHM sur un Mac ou un PC.
 
    Si un pare-feu est actif sur le Pi (par exemple `ufw`), autorisez le port : `sudo ufw allow 7878/tcp`.
 
-2. Sur la machine de l'IHM, passez l'adresse en argument (voir ci-dessus) ou, pour la rendre permanente, indiquez-la dans son `config.toml` :
+2. Sur la machine de l'IHM, ajoutez le moteur depuis l'IHM (« ＋ Ajouter un moteur »), passez l'adresse en argument (voir ci-dessus) ou indiquez-la dans son `config.toml` :
 
    ```toml
    adresse_moteur = "192.168.1.50:7878"
@@ -208,11 +248,11 @@ Exemple complet : moteur sur le Pi (`192.168.1.50`), IHM sur un Mac ou un PC.
 
    ```bash
    nc -vz 192.168.1.50 7878     # Linux/macOS
-   cargo run -p ui              # ou ./ui avec l'exécutable compilé
+   cargo run -p NetDisk-ui              # ou ./NetDisk-ui avec l'exécutable compilé
    ```
 
    ```powershell
    Test-NetConnection 192.168.1.50 -Port 7878   # Windows
    ```
 
-Le pied de la fenêtre affiche l'adresse du moteur utilisée. Les alertes Telegram et les noms d'appareils choisis depuis l'IHM sont enregistrés sur la machine du moteur. L'interface TCP n'a pas d'authentification : n'ouvrez le port qu'au réseau local de confiance, jamais sur Internet.
+Le pied de la fenêtre affiche le nom et l'adresse du moteur de l'onglet affiché. Les alertes Telegram et les noms d'appareils choisis depuis l'IHM sont enregistrés sur la machine du moteur. L'interface TCP n'a pas d'authentification : n'ouvrez le port qu'au réseau local de confiance, jamais sur Internet.
